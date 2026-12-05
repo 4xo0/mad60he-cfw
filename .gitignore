@@ -1,0 +1,8 @@
+.toolchain/
+build/
+stock/
+__pycache__/
+*.pyc
+*.o
+*.elf
+*.bin
