@@ -35,6 +35,7 @@ typedef struct {
     uint8_t  rt_r_ovr;      /* Per-key RT release override (0 = use global) */
     uint8_t  rt_active;     /* 1 = currently in RT tracking mode */
     uint8_t  pressed;       /* Logical pressed state (0/1) */
+    uint8_t  cal_ok;        /* 1 = bottom-out calibrated */
 } key_state_t;
 
 extern cfw_config_t g_cfg;

@@ -5,7 +5,7 @@
 #include "flash_store.h"
 
 #define CFW_VER_MAJ 3
-#define CFW_VER_MIN 1
+#define CFW_VER_MIN 2
 
 static uint8_t g_flash_loaded = 0;
 
@@ -123,10 +123,16 @@ static void handle_vendor_cmd(const uint8_t req[32]) {
         /* Guided bottom-out calibration mode: req[1]=1 start (resets cal_bot to cal_top-250), 0 stop */
         g_cal_mode = req[1] ? 1U : 0U;
         if (g_cal_mode) {
+            /* req[2]=1 forgets previous calibration, otherwise calibrated keys are kept */
+            if (req[2]) {
+                for (uint8_t i = 0; i < MATRIX_KEYS; i++)
+                    g_keys[i / MATRIX_COLS][i % MATRIX_COLS].cal_ok = 0;
+            }
             scanner_calibrate_top();
             for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
                 for (uint8_t c = 0; c < MATRIX_COLS; c++) {
                     key_state_t *k = &g_keys[r][c];
+                    if (k->cal_ok) continue;
                     k->cal_bot = (k->cal_top > 300U) ? (uint16_t)(k->cal_top - 300U) : 100U;
                 }
             }
@@ -164,6 +170,48 @@ static void handle_vendor_cmd(const uint8_t req[32]) {
         scanner_reset_keymap();
         rep[0] = 0x0AU;
         rep[1] = 0x01U;
+        usb_vendor_tx(rep);
+    } else if (cmd == 0x0BU) {
+        /* Calibration status: 70-bit bitmap in rep[1..9], count in rep[10] */
+        uint8_t n = 0;
+        rep[0] = 0x0BU;
+        for (uint8_t i = 0; i < MATRIX_KEYS; i++) {
+            if (g_keys[i / MATRIX_COLS][i % MATRIX_COLS].cal_ok) {
+                rep[1 + (i >> 3)] |= (uint8_t)(1U << (i & 7U));
+                n++;
+            }
+        }
+        rep[10] = n;
+        usb_vendor_tx(rep);
+    } else if (cmd == 0x0CU) {
+        /* Live view: 30 keys from req[1], bit7 = pressed, bits0-6 = travel in 0.04 mm */
+        uint8_t start = req[1];
+        rep[0] = 0x0CU;
+        rep[1] = start;
+        for (uint8_t i = 0; i < 30U; i++) {
+            uint8_t idx = (uint8_t)(start + i);
+            if (idx >= MATRIX_KEYS) break;
+            const key_state_t *k = &g_keys[idx / MATRIX_COLS][idx % MATRIX_COLS];
+            uint16_t t = (uint16_t)(k->travel >> 2);
+            if (t > 127U) t = 127U;
+            rep[2 + i] = (uint8_t)(t | (k->pressed ? 0x80U : 0U));
+        }
+        usb_vendor_tx(rep);
+    } else if (cmd == 0x0DU) {
+        /* Per-key overrides: 7 keys from req[1], 4 bytes each (act lo, act hi, rt press, rt release) */
+        uint8_t start = req[1];
+        rep[0] = 0x0DU;
+        rep[1] = start;
+        for (uint8_t i = 0; i < 7U; i++) {
+            uint8_t idx = (uint8_t)(start + i);
+            if (idx >= MATRIX_KEYS) break;
+            const key_state_t *k = &g_keys[idx / MATRIX_COLS][idx % MATRIX_COLS];
+            uint8_t o = (uint8_t)(2U + i * 4U);
+            rep[o + 0] = (uint8_t)(k->act_ovr & 0xFFU);
+            rep[o + 1] = (uint8_t)(k->act_ovr >> 8);
+            rep[o + 2] = k->rt_p_ovr;
+            rep[o + 3] = k->rt_r_ovr;
+        }
         usb_vendor_tx(rep);
     }
 }

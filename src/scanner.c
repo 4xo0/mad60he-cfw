@@ -7,6 +7,9 @@
 #define SANDBOX_DEFAULT 1
 #endif
 
+/* A key counts as calibrated once it has been pressed this many ADC counts below rest (~3.3 mm) */
+#define CAL_OK_SPAN 420U
+
 cfw_config_t g_cfg = {
     .sandbox       = SANDBOX_DEFAULT,
     .rt_enable     = 1,
@@ -157,12 +160,14 @@ void scanner_calibrate_top(void) {
         for (uint8_t c = 0; c < MATRIX_COLS; c++) {
             uint16_t base = (uint16_t)((acc[r][c] + (N / 2U)) / N);
             key_state_t *k = &g_keys[r][c];
+            /* Keep any learned travel span and just move it with the new rest point */
+            uint16_t span = (k->cal_top > k->cal_bot + 150U) ? (uint16_t)(k->cal_top - k->cal_bot) : 800U;
             k->raw_adc       = base;
             k->m0            = base;
             k->m1            = base;
             k->filt_q4       = (uint16_t)(base << 4);
             k->cal_top       = base;
-            k->cal_bot       = (base > 800U) ? (uint16_t)(base - 800U) : 100U;
+            k->cal_bot       = (base > span + 100U) ? (uint16_t)(base - span) : 100U;
             k->last_edge_cyc = now;
             k->drift_acc     = 0;
             k->travel        = 0;
@@ -208,6 +213,7 @@ static inline void update_key(key_state_t *k, uint16_t raw, uint32_t now_cyc, ui
         if (adc < k->cal_bot && (uint32_t)(k->cal_top - adc) < 2200UL) {
             k->cal_bot = adc;
             key_update_inv_span(k);
+            if ((uint32_t)(k->cal_top - k->cal_bot) >= CAL_OK_SPAN) k->cal_ok = 1;
         }
     } else {
         if (!k->pressed && !k->rt_active) {
