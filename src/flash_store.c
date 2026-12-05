@@ -57,6 +57,8 @@ bool flash_store_load(void) {
             g_keys[r][c].act_ovr  = blob->key_act[idx];
             g_keys[r][c].rt_p_ovr = blob->key_rt_p[idx];
             g_keys[r][c].rt_r_ovr = blob->key_rt_r[idx];
+            g_keymap[0][r][c]     = blob->keymap[0][idx];
+            g_keymap[1][r][c]     = blob->keymap[1][idx];
         }
     }
     return true;
@@ -77,9 +79,11 @@ bool flash_store_save(void) {
             uint8_t idx = (uint8_t)(r * MATRIX_COLS + c);
             blob.cal_top[idx]  = g_keys[r][c].cal_top;
             blob.cal_bot[idx]  = g_keys[r][c].cal_bot;
-            blob.key_act[idx]  = g_keys[r][c].act_ovr;
-            blob.key_rt_p[idx] = g_keys[r][c].rt_p_ovr;
-            blob.key_rt_r[idx] = g_keys[r][c].rt_r_ovr;
+            blob.key_act[idx]   = g_keys[r][c].act_ovr;
+            blob.key_rt_p[idx]  = g_keys[r][c].rt_p_ovr;
+            blob.key_rt_r[idx]  = g_keys[r][c].rt_r_ovr;
+            blob.keymap[0][idx] = g_keymap[0][r][c];
+            blob.keymap[1][idx] = g_keymap[1][r][c];
         }
     }
     blob.crc32 = crc32_calc((const uint8_t *)&blob, sizeof(flash_blob_t) - 4U);

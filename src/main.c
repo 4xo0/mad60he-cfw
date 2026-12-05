@@ -5,7 +5,7 @@
 #include "flash_store.h"
 
 #define CFW_VER_MAJ 3
-#define CFW_VER_MIN 0
+#define CFW_VER_MIN 1
 
 static uint8_t g_flash_loaded = 0;
 
@@ -134,6 +134,36 @@ static void handle_vendor_cmd(const uint8_t req[32]) {
         }
         rep[0] = 0x07U;
         rep[1] = g_cal_mode;
+        usb_vendor_tx(rep);
+    } else if (cmd == 0x08U) {
+        /* Read keymap: req[1]=layer (0/1), req[2]=start_idx, req[3]=count (<=28) */
+        uint8_t layer = req[1] ? 1U : 0U;
+        uint8_t start = req[2];
+        uint8_t cnt   = req[3] > 28U ? 28U : req[3];
+        rep[0] = 0x08U;
+        rep[1] = layer;
+        rep[2] = start;
+        for (uint8_t i = 0; i < cnt; i++) {
+            uint8_t idx = (uint8_t)(start + i);
+            if (idx >= MATRIX_KEYS) break;
+            rep[3 + i] = g_keymap[layer][idx / MATRIX_COLS][idx % MATRIX_COLS];
+        }
+        usb_vendor_tx(rep);
+    } else if (cmd == 0x09U) {
+        /* Set keycode: req[1]=layer (0/1), req[2]=idx, req[3]=hid_keycode */
+        uint8_t layer = req[1] ? 1U : 0U;
+        uint8_t idx   = req[2];
+        if (idx < MATRIX_KEYS) {
+            g_keymap[layer][idx / MATRIX_COLS][idx % MATRIX_COLS] = req[3];
+        }
+        rep[0] = 0x09U;
+        rep[1] = 0x01U;
+        usb_vendor_tx(rep);
+    } else if (cmd == 0x0AU) {
+        /* Reset keymap to factory ANSI 60% defaults */
+        scanner_reset_keymap();
+        rep[0] = 0x0AU;
+        rep[1] = 0x01U;
         usb_vendor_tx(rep);
     }
 }

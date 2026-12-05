@@ -24,8 +24,18 @@ cfw_config_t g_cfg = {
 };
 
 key_state_t g_keys[MATRIX_ROWS][MATRIX_COLS];
+uint8_t     g_keymap[2][MATRIX_ROWS][MATRIX_COLS];
 uint32_t    g_scan_hz = 0;
 uint8_t     g_cal_mode = 0;
+
+void scanner_reset_keymap(void) {
+    for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
+        for (uint8_t c = 0; c < MATRIX_COLS; c++) {
+            g_keymap[0][r][c] = keymap_l0[r][c];
+            g_keymap[1][r][c] = keymap_l1[r][c];
+        }
+    }
+}
 
 typedef struct {
     GPIO_TypeDef *port;
@@ -114,6 +124,7 @@ void scanner_init(void) {
     ADC1->CR2 = (1UL << 0) | (1UL << 8) | (1UL << 9);
     delay_ms(20);
 
+    scanner_reset_keymap();
     scanner_calibrate_top();
 }
 
@@ -331,9 +342,18 @@ void scanner_build_nkro_report(uint8_t report[16]) {
     for (int i = 0; i < 16; i++) report[i] = 0;
     if (g_cfg.sandbox || g_cal_mode) return;
 
-    uint8_t fn_held = g_keys[4][13].pressed;
-    uint8_t mods = 0;
+    /* Check if any key bound to KC_FN on Layer 0 is pressed */
+    uint8_t fn_held = 0;
+    for (uint8_t r = 0; r < MATRIX_ROWS && !fn_held; r++) {
+        for (uint8_t c = 0; c < MATRIX_COLS; c++) {
+            if (g_keys[r][c].pressed && g_keymap[0][r][c] == KC_FN) {
+                fn_held = 1;
+                break;
+            }
+        }
+    }
 
+    uint8_t mods = 0;
     for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
         for (uint8_t c = 0; c < MATRIX_COLS; c++) {
             if (!g_keys[r][c].pressed) continue;
@@ -345,11 +365,11 @@ void scanner_build_nkro_report(uint8_t report[16]) {
                 }
             }
 
-            uint8_t kc = keymap_l0[r][c];
-            if (kc == 0x00U || kc == KC_FN) continue;
-            if (fn_held && keymap_l1[r][c] != 0x00U) {
-                kc = keymap_l1[r][c];
+            uint8_t kc = g_keymap[0][r][c];
+            if (fn_held && g_keymap[1][r][c] != 0x00U) {
+                kc = g_keymap[1][r][c];
             }
+            if (kc == 0x00U || kc == KC_FN) continue;
 
             if (kc >= 0xE0U && kc <= 0xE7U) {
                 mods |= (uint8_t)(1U << (kc - 0xE0U));

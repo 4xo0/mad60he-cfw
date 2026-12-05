@@ -39,10 +39,12 @@ typedef struct {
 
 extern cfw_config_t g_cfg;
 extern key_state_t  g_keys[MATRIX_ROWS][MATRIX_COLS];
+extern uint8_t      g_keymap[2][MATRIX_ROWS][MATRIX_COLS];
 extern uint32_t     g_scan_hz;
 extern uint8_t      g_cal_mode;
 
 void scanner_init(void);
+void scanner_reset_keymap(void);
 void scanner_apply_adc_timing(void);
 void scanner_recompute_inv_spans(void);
 void scanner_calibrate_top(void);
