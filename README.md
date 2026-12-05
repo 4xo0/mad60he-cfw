@@ -30,6 +30,8 @@ python tools/flash.py build/mad60_open_sandbox.bin
 If anything goes wrong, hold `ESC` while plugging the keyboard in to boot into the stock `373B:201F` bootloader and flash again.
 
 ## Config & calibration
+You can configure everything in the browser (Chrome / Edge WebHID) at **https://ex0.dev/mad60**, or use the CLI:
+
 ```bash
 python tools/scope.py info
 python tools/scope.py dump
