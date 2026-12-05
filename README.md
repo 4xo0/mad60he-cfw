@@ -2,16 +2,17 @@
 
 Had a spare MADLIONS MAD60 HE (standard non-RGB, `373B:1053`) sitting around so I opened its firmware in Ghidra to see how bad it was. Found a hardcoded +-5 ADC deadzone before rapid trigger even runs, a floor-truncated float kalman filter running inside the ADC ISR, an 840-cycle busy-wait stall on every column switch, and a 2700 mV clamp bug that breaks switches resting above 2700 mV after an EEPROM reset.
 
-So I just wrote a replacement firmware from scratch in C (~10 KB vs 77 KB stock). It leaves the stock bootloader (`373B:201F`) alone so you can always reflash or go back to stock.
+So I just wrote a replacement firmware from scratch in C (~12.6 KB vs 77 KB stock). It leaves the stock bootloader (`373B:201F`) alone so you can always reflash or go back to stock.
 
 ## What it does
 - 8000 Hz USB High-Speed, full NKRO
-- Pipelined ADC+DMA scanner (~7.3 kHz default, can be pushed up to ~11 kHz)
+- Pipelined ADC+DMA scanner (~7.3 kHz default, up to ~11.9 kHz with overlapped mux settling)
 - `median3` + light Q4 EMA (~0.25 ms lag, <1 count RMS noise)
 - Physical Hall-effect curve LUT (or linear if you prefer)
 - 0.01 mm Rapid Trigger, Continuous RT, A/D SOCD, per-key overrides
 - 0 ms press/release chatter guard (2 ms default, configurable down to 0)
-- Saves settings and per-key calibration to internal flash (Sector 7)
+- Dual-polarity Hall switch auto-detection during calibration
+- Saves settings, 2-layer keymap, and per-key calibration to internal flash (Sector 7 append-only log, <10 ms save)
 - Built-in sandbox mode (mutes all keypresses while keeping live telemetry working so you don't spam your desktop when testing)
 
 ## Build & flash

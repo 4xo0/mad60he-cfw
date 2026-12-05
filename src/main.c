@@ -5,7 +5,7 @@
 #include "flash_store.h"
 
 #define CFW_VER_MAJ 3
-#define CFW_VER_MIN 3
+#define CFW_VER_MIN 4
 
 static uint8_t g_flash_loaded = 0;
 
@@ -13,14 +13,13 @@ static void handle_vendor_cmd(const uint8_t req[32]) {
     uint8_t rep[32];
     for (int i = 0; i < 32; i++) rep[i] = 0;
 
-    /* Compatible with tools/flash.py: [0x96, 0x96, *, 0x96] -> jump to 373B:201F bootloader */
+    /* Compatible with tools/flash.py: [0x96, 0x96, *, 0x96] -> jump to bootloader */
     if (req[0] == 0x96U && req[1] == 0x96U && req[3] == 0x96U) {
         bootloader_jump();
     }
 
     uint8_t cmd = req[0];
     if (cmd == 0x01U) {
-        /* Get CFW Info & Live Config */
         uint16_t flash_kb = STM32_FLASH_SIZE_KB;
         uint16_t hz = (g_scan_hz > 65535UL) ? 65535U : (uint16_t)g_scan_hz;
         rep[0]  = 0x01U;
@@ -51,7 +50,6 @@ static void handle_vendor_cmd(const uint8_t req[32]) {
         rep[25] = g_cfg.chatter_ms;
         usb_vendor_tx(rep);
     } else if (cmd == 0x02U) {
-        /* Read up to 6 keys: req[1]=start_idx (0..69), req[2]=count (1..6) */
         uint8_t start = req[1];
         uint8_t cnt   = req[2];
         if (cnt > 6U) cnt = 6U;
@@ -60,9 +58,7 @@ static void handle_vendor_cmd(const uint8_t req[32]) {
         for (uint8_t i = 0; i < cnt; i++) {
             uint8_t idx = (uint8_t)(start + i);
             if (idx >= MATRIX_KEYS) break;
-            uint8_t r = idx / MATRIX_COLS;
-            uint8_t c = idx % MATRIX_COLS;
-            const key_state_t *k = &g_keys[r][c];
+            const key_state_t *k = &g_keys[idx / MATRIX_COLS][idx % MATRIX_COLS];
             uint8_t o = (uint8_t)(2U + i * 5U);
             rep[o + 0] = (uint8_t)(k->raw_adc & 0xFFU);
             rep[o + 1] = (uint8_t)(k->raw_adc >> 8);
@@ -72,7 +68,6 @@ static void handle_vendor_cmd(const uint8_t req[32]) {
         }
         usb_vendor_tx(rep);
     } else if (cmd == 0x03U) {
-        /* Live Global Config Update */
         g_cfg.sandbox       = req[1] ? 1U : 0U;
         g_cfg.rt_enable     = req[2] ? 1U : 0U;
         uint16_t act        = (uint16_t)(req[3] | (req[4] << 8));
@@ -90,59 +85,76 @@ static void handle_vendor_cmd(const uint8_t req[32]) {
             scanner_apply_adc_timing();
         }
         if (req[14] <= 20U) g_cfg.chatter_ms = req[14];
+        g_matrix_dirty = 1;
         rep[0] = 0x03U;
         rep[1] = 0x01U;
         usb_vendor_tx(rep);
     } else if (cmd == 0x04U) {
-        /* Re-calibrate resting top baselines */
         scanner_calibrate_top();
         rep[0] = 0x04U;
         rep[1] = 0x01U;
         usb_vendor_tx(rep);
     } else if (cmd == 0x05U) {
-        /* Save config + per-key calibration + overrides to Sector 7 Flash */
         bool ok = flash_store_save();
         if (ok) g_flash_loaded = 1;
         rep[0] = 0x05U;
         rep[1] = ok ? 1U : 0U;
         usb_vendor_tx(rep);
     } else if (cmd == 0x06U) {
-        /* Per-key override: req[1]=idx, req[2..3]=act_ovr (0=global), req[4]=rt_p_ovr, req[5]=rt_r_ovr */
+        /* Per-key override with bounds clamping (0 = use global) */
         uint8_t idx = req[1];
         if (idx < MATRIX_KEYS) {
-            uint8_t r = idx / MATRIX_COLS;
-            uint8_t c = idx % MATRIX_COLS;
-            g_keys[r][c].act_ovr  = (uint16_t)(req[2] | (req[3] << 8));
-            g_keys[r][c].rt_p_ovr = req[4];
-            g_keys[r][c].rt_r_ovr = req[5];
+            uint16_t act = (uint16_t)(req[2] | (req[3] << 8));
+            uint8_t  rtp = req[4];
+            uint8_t  rtr = req[5];
+            if (act != 0U) {
+                if (act < 5U) act = 5U;
+                else if (act > 390U) act = 390U;
+            }
+            if (rtp > 200U) rtp = 200U;
+            if (rtr > 200U) rtr = 200U;
+            key_state_t *k = &g_keys[idx / MATRIX_COLS][idx % MATRIX_COLS];
+            k->act_ovr  = act;
+            k->rt_p_ovr = rtp;
+            k->rt_r_ovr = rtr;
         }
         rep[0] = 0x06U;
         rep[1] = 0x01U;
         usb_vendor_tx(rep);
     } else if (cmd == 0x07U) {
-        /* Guided bottom-out calibration mode: req[1]=1 start (resets cal_bot to cal_top-250), 0 stop */
         g_cal_mode = req[1] ? 1U : 0U;
         if (g_cal_mode) {
-            /* req[2]=1 forgets previous calibration, otherwise calibrated keys are kept */
             if (req[2]) {
-                for (uint8_t i = 0; i < MATRIX_KEYS; i++)
-                    g_keys[i / MATRIX_COLS][i % MATRIX_COLS].cal_ok = 0;
+                for (uint8_t i = 0; i < MATRIX_KEYS; i++) {
+                    key_state_t *k = &g_keys[i / MATRIX_COLS][i % MATRIX_COLS];
+                    k->cal_ok   = 0;
+                    k->polarity = 0;
+                }
             }
             scanner_calibrate_top();
             for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
                 for (uint8_t c = 0; c < MATRIX_COLS; c++) {
                     key_state_t *k = &g_keys[r][c];
                     if (k->cal_ok) continue;
-                    k->cal_bot = (k->cal_top > 300U) ? (uint16_t)(k->cal_top - 300U) : 100U;
+                    k->cal_span = 260U; /* low start threshold so pressing expands span */
+                }
+            }
+            scanner_recompute_inv_spans();
+        } else {
+            /* Restore uncalibrated keys back to safe default span (fixes 2.6x oversensitivity!) */
+            for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
+                for (uint8_t c = 0; c < MATRIX_COLS; c++) {
+                    key_state_t *k = &g_keys[r][c];
+                    if (!k->cal_ok) k->cal_span = DEF_CAL_SPAN;
                 }
             }
             scanner_recompute_inv_spans();
         }
+        g_matrix_dirty = 1;
         rep[0] = 0x07U;
         rep[1] = g_cal_mode;
         usb_vendor_tx(rep);
     } else if (cmd == 0x08U) {
-        /* Read keymap: req[1]=layer (0/1), req[2]=start_idx, req[3]=count (<=28) */
         uint8_t layer = req[1] ? 1U : 0U;
         uint8_t start = req[2];
         uint8_t cnt   = req[3] > 28U ? 28U : req[3];
@@ -156,23 +168,21 @@ static void handle_vendor_cmd(const uint8_t req[32]) {
         }
         usb_vendor_tx(rep);
     } else if (cmd == 0x09U) {
-        /* Set keycode: req[1]=layer (0/1), req[2]=idx, req[3]=hid_keycode */
         uint8_t layer = req[1] ? 1U : 0U;
         uint8_t idx   = req[2];
         if (idx < MATRIX_KEYS) {
             g_keymap[layer][idx / MATRIX_COLS][idx % MATRIX_COLS] = req[3];
+            g_matrix_dirty = 1;
         }
         rep[0] = 0x09U;
         rep[1] = 0x01U;
         usb_vendor_tx(rep);
     } else if (cmd == 0x0AU) {
-        /* Reset keymap to factory ANSI 60% defaults */
         scanner_reset_keymap();
         rep[0] = 0x0AU;
         rep[1] = 0x01U;
         usb_vendor_tx(rep);
     } else if (cmd == 0x0BU) {
-        /* Calibration status: 70-bit bitmap in rep[1..9], count in rep[10] */
         uint8_t n = 0;
         rep[0] = 0x0BU;
         for (uint8_t i = 0; i < MATRIX_KEYS; i++) {
@@ -184,7 +194,6 @@ static void handle_vendor_cmd(const uint8_t req[32]) {
         rep[10] = n;
         usb_vendor_tx(rep);
     } else if (cmd == 0x0CU) {
-        /* Live view: 30 keys from req[1], bit7 = pressed, bits0-6 = travel in 0.04 mm */
         uint8_t start = req[1];
         rep[0] = 0x0CU;
         rep[1] = start;
@@ -198,7 +207,6 @@ static void handle_vendor_cmd(const uint8_t req[32]) {
         }
         usb_vendor_tx(rep);
     } else if (cmd == 0x0DU) {
-        /* Per-key overrides: 7 keys from req[1], 4 bytes each (act lo, act hi, rt press, rt release) */
         uint8_t start = req[1];
         rep[0] = 0x0DU;
         rep[1] = start;
@@ -227,14 +235,21 @@ int main(void) {
     usb_hs_init();
     scanner_init();
 
+    uint8_t def_settle = g_cfg.settle_us;
+    uint8_t def_smp    = g_cfg.adc_smp;
     if (flash_store_load()) {
         g_flash_loaded = 1;
         scanner_apply_adc_timing();
-        scanner_recompute_inv_spans();
+        if (g_cfg.settle_us != def_settle || g_cfg.adc_smp != def_smp) {
+            scanner_calibrate_top();
+        } else {
+            scanner_recompute_inv_spans();
+        }
     }
 
     uint8_t prev_rep[16] = {0};
     uint8_t cur_rep[16]  = {0};
+    bool    tx_pending   = false;
     uint32_t scans = 0;
     uint32_t t_sec = DWT_CYCCNT;
 
@@ -249,11 +264,14 @@ int main(void) {
         }
 
         if (usb_hs_configured()) {
-            scanner_build_nkro_report(cur_rep);
-            if (report_changed(cur_rep, prev_rep)) {
-                if (usb_send_keyboard(cur_rep)) {
-                    for (int i = 0; i < 16; i++) prev_rep[i] = cur_rep[i];
-                }
+            if (g_matrix_dirty) {
+                g_matrix_dirty = 0;
+                scanner_build_nkro_report(cur_rep);
+                tx_pending = report_changed(cur_rep, prev_rep);
+            }
+            if (tx_pending && usb_send_keyboard(cur_rep)) {
+                for (int i = 0; i < 16; i++) prev_rep[i] = cur_rep[i];
+                tx_pending = false;
             }
             if (usb_vendor_rx_available()) {
                 uint8_t req[32];
