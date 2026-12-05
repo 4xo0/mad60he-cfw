@@ -21,6 +21,7 @@ typedef struct {
 
 typedef struct {
     uint16_t raw_adc;       /* Latest filtered 12-bit ADC sample (0..4095) */
+    uint16_t prev_adc;      /* Previous filtered ADC for stillness check */
     uint16_t m0, m1;        /* Previous 2 raw samples for 3-sample median filter */
     uint16_t filt_q4;       /* EMA state in Q4 fixed point */
     uint16_t cal_top;       /* Resting (key up) ADC baseline */

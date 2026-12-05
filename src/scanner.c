@@ -163,6 +163,7 @@ void scanner_calibrate_top(void) {
             /* Keep any learned travel span and just move it with the new rest point */
             uint16_t span = (k->cal_top > k->cal_bot + 150U) ? (uint16_t)(k->cal_top - k->cal_bot) : 800U;
             k->raw_adc       = base;
+            k->prev_adc      = base;
             k->m0            = base;
             k->m1            = base;
             k->filt_q4       = (uint16_t)(base << 4);
@@ -206,9 +207,11 @@ static inline void update_key(key_state_t *k, uint16_t raw, uint32_t now_cyc, ui
         k->filt_q4 = (uint16_t)((int32_t)k->filt_q4 + (diff >> sh));
         adc = (uint16_t)((k->filt_q4 + 8U) >> 4);
     }
-    k->raw_adc = adc;
+    int32_t step = (int32_t)adc - (int32_t)k->prev_adc;
+    k->prev_adc = adc;
+    k->raw_adc  = adc;
 
-    /* 3. Calibration & slow resting thermal-drift tracking */
+    /* 3. Calibration & symmetric stillness-gated thermal-drift tracking */
     if (g_cal_mode) {
         if (adc < k->cal_bot && (uint32_t)(k->cal_top - adc) < 2200UL) {
             k->cal_bot = adc;
@@ -216,15 +219,15 @@ static inline void update_key(key_state_t *k, uint16_t raw, uint32_t now_cyc, ui
             if ((uint32_t)(k->cal_top - k->cal_bot) >= CAL_OK_SPAN) k->cal_ok = 1;
         }
     } else {
-        if (!k->pressed && !k->rt_active) {
+        if (!k->pressed && !k->rt_active && step >= -2 && step <= 2) {
             int32_t d = (int32_t)adc - (int32_t)k->cal_top;
-            if (d >= -12 && d <= 20) {
+            if (d >= -40 && d <= 40) {
                 k->drift_acc += d;
-                if (k->drift_acc >= 512) {
+                if (k->drift_acc >= 4096) {
                     k->cal_top++;
                     k->drift_acc = 0;
                     key_update_inv_span(k);
-                } else if (k->drift_acc <= -512) {
+                } else if (k->drift_acc <= -4096) {
                     k->cal_top--;
                     k->drift_acc = 0;
                     key_update_inv_span(k);
@@ -232,6 +235,8 @@ static inline void update_key(key_state_t *k, uint16_t raw, uint32_t now_cyc, ui
             } else {
                 k->drift_acc = 0;
             }
+        } else {
+            k->drift_acc = 0;
         }
         if (adc < k->cal_bot && (uint32_t)(k->cal_top - adc) < 2200UL) {
             k->cal_bot = adc;
@@ -239,12 +244,12 @@ static inline void update_key(key_state_t *k, uint16_t raw, uint32_t now_cyc, ui
         }
     }
 
-    /* 4. Zero-division travel mapping with 8-count resting noise floor */
+    /* 4. Zero-division travel mapping with 10-count resting floor */
     uint32_t delta = (adc < k->cal_top) ? (uint32_t)(k->cal_top - adc) : 0UL;
-    if (delta <= 8UL) {
+    if (delta <= 10UL) {
         delta = 0UL;
     } else {
-        delta -= 8UL;
+        delta -= 10UL;
     }
     uint32_t norm = (delta * k->inv_span_q16) >> 16;
     if (norm > 1023UL) norm = 1023UL;
