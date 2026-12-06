@@ -1,48 +1,50 @@
 # mad60he-cfw
 
-Had a spare MADLIONS MAD60 HE (standard non-RGB, `373B:1053`) sitting around so I opened its firmware in Ghidra to see how bad it was. Found a hardcoded +-5 ADC deadzone before rapid trigger even runs, a floor-truncated float kalman filter running inside the ADC ISR, an 840-cycle busy-wait stall on every column switch, and a 2700 mV clamp bug that breaks switches resting above 2700 mV after an EEPROM reset.
+Open-source custom firmware for the **MADLIONS MAD60 HE** (standard non-RGB, `373B:1053`).
 
-So I just wrote a replacement firmware from scratch in C (~12.6 KB vs 77 KB stock). It leaves the stock bootloader (`373B:201F`) alone so you can always reflash or go back to stock.
+I had a cheap ~$30 MAD60 HE lying around and made the mistake of opening the stock firmware in Ghidra to see what it was doing. It was pretty rough: a hidden deadzone before rapid trigger even runs, a slow Kalman filter choking the interrupt handler, wasted wait loops on every column, and a clamping bug that can literally break resting keys after a reset.
 
-## What it does
-- 8000 Hz USB High-Speed, full NKRO
-- Triple Regular Simultaneous ADC (`ADC1+ADC2+ADC3` via `CDR` + DMA2, 2 slots/col) + free 2x hardware oversampling on the `ASDF` home row (~11.2 kHz clean, ~13.8 kHz fast clean, ~14.4 kHz max)
-- Hot scanner state & Hall LUT in 64 KB zero-wait-state CCM RAM (`0x10000000`, zero DMA bus contention)
-- Internal `VREFINT` + die temperature monitoring (rail-sag drift guard + live voltage/temp telemetry)
-- `median3` + light Q4 EMA (~0.25 ms lag, <1 count RMS noise)
-- Physical Hall-effect curve LUT (or linear if you prefer)
-- 0.01 mm Rapid Trigger, Continuous RT, A/D SOCD, per-key overrides
-- 0 ms press/release chatter guard (2 ms default, configurable down to 0)
-- Dual-polarity Hall switch auto-detection during calibration
-- Saves settings, 2-layer keymap, and per-key calibration to internal flash (Sector 7 append-only log, <10 ms save)
-- Built-in sandbox mode (mutes all keypresses while keeping live telemetry working so you don't spam your desktop when testing)
+So I wrote a new firmware from scratch in C (~13 KB vs 77 KB stock). It doesn't touch the stock bootloader (`373B:201F`), so you can always flash back to stock whenever you want.
 
-## Build & flash
-Needs `arm-none-eabi-gcc` and Python 3 with `hidapi` (`pip install hidapi`).
+## What you actually get
+- **True 8000 Hz USB** with full NKRO
+- **Up to ~14.4 kHz full-board scan rate** (runs all 3 internal ADCs in parallel instead of 1, with ~11–13.8 kHz even on the cleanest sampling modes)
+- **Sub-millisecond response** with zero forced press/release debounce lag
+- **0.01 mm Rapid Trigger**, Continuous RT, per-key actuation/RT overrides, and keymap-aware A/D SOCD
+- **Real Hall-effect travel curve** (or linear if you prefer) + auto-detection for both normal and inverted-magnet switches
+- **2-layer keymap + instant saves** (~10 ms flash save, no freezing)
+- **Live voltage & MCU temp monitoring** + automatic drift tracking so keys don't randomly self-tap as the board warms up
+- **Browser configurator & flasher** at **[ex0.dev/mad60](https://ex0.dev/mad60)** with a 3D live travel view (Chrome / Edge WebHID, nothing to install)
+
+## Easiest way to install
+1. Open **[ex0.dev/mad60](https://ex0.dev/mad60)** in Chrome or Edge.
+2. Click **Bootloader**, then **Flash CFW**.
+3. Run a quick **Calibrate** (press every key all the way down once) and hit **Save**.
+
+If anything ever goes weird, hold **ESC** while plugging the keyboard in to boot straight into the stock bootloader (`373B:201F`) and reflash.
+
+## Building from source
+If you want to compile or tweak it yourself, you'll need `arm-none-eabi-gcc` and Python 3 with `hidapi` (`pip install hidapi`):
 
 ```bash
 python build.py
 python tools/flash.py build/mad60_open.bin
 ```
 
-Safe test build (no keystrokes sent to PC):
-```bash
-python tools/flash.py build/mad60_open_sandbox.bin
-```
+There's also a sandbox build (`build/mad60_open_sandbox.bin`) that mutes all keypresses while keeping live telemetry working, so you can mess with the scanner without spamming your desktop.
 
-If anything goes wrong, hold `ESC` while plugging the keyboard in to boot into the stock `373B:201F` bootloader and flash again.
-
-## Config & calibration
-You can configure everything in the browser (Chrome / Edge WebHID) at **https://ex0.dev/mad60**, or use the CLI:
-
+CLI tool if you prefer the terminal over the web app:
 ```bash
 python tools/scope.py info
 python tools/scope.py dump
-python tools/scope.py noise 44 200
 python tools/scope.py fullcal 10
 python tools/scope.py set --act 0.40 --rt-press 0.10 --rt-rel 0.10
-python tools/scope.py key 44 --act 0.20 --rt-press 0.08 --rt-rel 0.08
 python tools/scope.py save
 ```
 
-Hardware notes (pinout, clocks, USB HS PHY, bootloader protocol) are in [docs.md](docs.md).
+All the nerdy hardware notes (pinout, clocks, triple-ADC setup, CCM RAM, USB HS PHY, bootloader protocol) are over in [docs.md](docs.md).
+
+## Conclusion
+Turns out this $30 AliExpress Hall-effect board actually had solid silicon under the hood the whole time, the stock firmware was just kneecapping it. With a clean custom firmware, it goes toe-to-toe with $200 boards like a Wooting on raw scan speed, rapid trigger responsiveness, and latency.
+
+Still sounds and feels like a $30 plastic keyboard though. Haven't figured out how to patch the case in C yet.
