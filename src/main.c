@@ -5,7 +5,7 @@
 #include "flash_store.h"
 
 #define CFW_VER_MAJ 3
-#define CFW_VER_MIN 9
+#define CFW_VER_MIN 10
 
 static uint8_t g_flash_loaded = 0;
 
@@ -218,7 +218,7 @@ static void handle_vendor_cmd(const uint8_t req[32]) {
             uint8_t idx = (uint8_t)(start + i);
             if (idx >= MATRIX_KEYS) break;
             const key_state_t *k = &g_keys[idx / MATRIX_COLS][idx % MATRIX_COLS];
-            uint16_t t = (uint16_t)(k->travel >> 2);
+            uint16_t t = (uint16_t)((k->travel + 2U) >> 2);
             if (t > 127U) t = 127U;
             rep[2 + i] = (uint8_t)(t | (k->pressed ? 0x80U : 0U));
         }
@@ -266,45 +266,50 @@ int main(void) {
     bool    was_cfg      = false;
     uint32_t scans = 0;
     uint32_t t_sec = DWT_CYCCNT;
+    uint8_t  env_sec = 0;
 
     while (1) {
-        if (scanner_poll_col()) {
+        bool scan_done = scanner_poll_col();
+        if (scan_done) {
             scans++;
             if ((uint32_t)(DWT_CYCCNT - t_sec) >= SYSCLK_HZ) {
                 g_scan_hz = scans;
                 scans = 0;
                 t_sec = DWT_CYCCNT;
                 scanner_update_timing_cache();
-                /* Only sample VREFINT/Temp when zero physical keys are pressed (0 us gameplay jitter!) */
-                if (!g_cal_mode && !g_any_pressed) {
+                /* Sample VREFINT/Temp every 10 s when idle (0 us gameplay jitter, rare TIM1 pause) */
+                if (!g_cal_mode && !g_any_pressed && ++env_sec >= 10U) {
+                    env_sec = 0;
                     scanner_sample_env(0U);
                 }
             }
         }
 
-        if (usb_hs_configured()) {
-            if (!was_cfg) {
-                was_cfg = true;
-                for (int i = 0; i < 16; i++) prev_rep[i] = 0;
-                tx_pending     = false;
-                g_matrix_dirty = 1;
+        if (g_matrix_dirty || tx_pending || scan_done) {
+            if (usb_hs_configured()) {
+                if (!was_cfg) {
+                    was_cfg = true;
+                    for (int i = 0; i < 16; i++) prev_rep[i] = 0;
+                    tx_pending     = false;
+                    g_matrix_dirty = 1;
+                }
+                if (g_matrix_dirty) {
+                    g_matrix_dirty = 0;
+                    scanner_build_nkro_report(cur_rep);
+                    tx_pending = report_changed(cur_rep, prev_rep);
+                }
+                if (tx_pending && usb_send_keyboard(cur_rep)) {
+                    for (int i = 0; i < 16; i++) prev_rep[i] = cur_rep[i];
+                    tx_pending = false;
+                }
+                if (scan_done && usb_vendor_rx_available()) {
+                    uint8_t req[32];
+                    usb_vendor_rx_read(req);
+                    handle_vendor_cmd(req);
+                }
+            } else {
+                was_cfg = false;
             }
-            if (g_matrix_dirty) {
-                g_matrix_dirty = 0;
-                scanner_build_nkro_report(cur_rep);
-                tx_pending = report_changed(cur_rep, prev_rep);
-            }
-            if (tx_pending && usb_send_keyboard(cur_rep)) {
-                for (int i = 0; i < 16; i++) prev_rep[i] = cur_rep[i];
-                tx_pending = false;
-            }
-            if (usb_vendor_rx_available()) {
-                uint8_t req[32];
-                usb_vendor_rx_read(req);
-                handle_vendor_cmd(req);
-            }
-        } else {
-            was_cfg = false;
         }
     }
 }

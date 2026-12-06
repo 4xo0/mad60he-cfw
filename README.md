@@ -4,13 +4,13 @@ Open-source custom firmware for the **MADLIONS MAD60 HE** (standard non-RGB, `37
 
 I had a cheap ~$30 MAD60 HE lying around and made the mistake of opening the stock firmware in Ghidra to see what it was doing. It was pretty rough: a hidden deadzone before rapid trigger even runs, a slow Kalman filter choking the interrupt handler, wasted wait loops on every column, and a clamping bug that can literally break resting keys after a reset.
 
-So I wrote a new firmware from scratch in C (~13 KB vs 77 KB stock). It doesn't touch the stock bootloader (`373B:201F`), so you can always flash back to stock whenever you want.
+So I wrote a new firmware from scratch in C (~15 KB vs 77 KB stock). It doesn't touch the stock bootloader (`373B:201F`), so you can always flash back to stock whenever you want.
 
 ## What you actually get
 - **True 8000 Hz USB** with full NKRO
-- **9.4 to 16.0 kHz hardware-paced full-board scan rate** (runs all 3 internal ADCs in parallel driven autonomously by hardware timers + 5 DMA streams, with 2x oversampling on every key and 4x on the ASDF home row)
+- **9.4 to 13.3 kHz hardware-paced full-board scan rate** (runs all 3 internal ADCs in parallel driven autonomously by hardware timers + 5 DMA streams, with 2x oversampling on every key and 4x on the ASDF home row)
 - **Sub-millisecond response** with zero forced press/release debounce lag
-- **0.01 mm Rapid Trigger**, Continuous RT, toggleable **Snap Release** (velocity-assisted RT reversals), per-key actuation/RT overrides, and keymap-aware A/D SOCD
+- **0.01 mm Rapid Trigger**, Continuous RT, toggleable **Snap Release** (velocity-assisted RT releases), per-key actuation/RT overrides, and keymap-aware A/D SOCD
 - **Real Hall-effect travel curve** (or linear if you prefer) + auto-detection for both normal and inverted-magnet switches
 - **2-layer keymap + instant saves** (~10 ms flash save, no freezing)
 - **Live voltage & MCU temp monitoring** + automatic drift tracking so keys don't randomly self-tap as the board warms up

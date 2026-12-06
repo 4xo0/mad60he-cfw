@@ -150,9 +150,27 @@ static void hw_scan_start(void) {
     uint32_t settle_ticks = (uint32_t)g_cfg.settle_us * CYCLES_US;
     if (settle_ticks < 24U) settle_ticks = 24U; /* safely after CCR1/2/4 = 1 */
     uint32_t period_ticks = settle_ticks + (uint32_t)smp_adc_ticks[smp] + 80U;
-    if (period_ticks < 750U) period_ticks = 750U; /* 16.000 kHz cap so CPU always keeps up */
+    if (period_ticks < 900U) period_ticks = 900U; /* 13.333 kHz cap so CPU always stays 1:1 locked to DMA */
 
     hw_scan_stop();
+
+    /* Configure TIM1 BEFORE arming ADC1 so jumping CNT -> ARR-1 (OC3REF HIGH)
+       cannot generate a spurious rising-edge ADC trigger while columns are deselected */
+    TIM1->PSC   = 0;
+    TIM1->RCR   = 0;
+    TIM1->ARR   = period_ticks - 1U;
+    TIM1->CCR1  = 1U;
+    TIM1->CCR2  = 1U;
+    TIM1->CCR3  = settle_ticks;
+    TIM1->CCR4  = 1U;
+    TIM1->CCMR1 = 0;
+    TIM1->CCMR2 = (7UL << 4);  /* OC3M = PWM Mode 2: LOW while CNT < CCR3, rises HIGH at CNT == CCR3 */
+    TIM1->CCER  = (1UL << 8);  /* CC3E = 1 */
+    TIM1->BDTR  = (1UL << 15); /* MOE = 1 */
+    TIM1->EGR   = 1UL;         /* UG: load shadow registers (CNT=0, OC3REF=LOW) */
+    TIM1->CNT   = period_ticks - 1U; /* OC3REF goes HIGH now while ADC trigger is disabled */
+    TIM1->SR    = 0;
+    TIM1->DIER  = (1UL << 8) | (1UL << 9) | (1UL << 10) | (1UL << 12); /* UDE | CC1DE | CC2DE | CC4DE */
 
     /* Clear all DMA2 flags */
     DMA2->LIFCR = 0x0F7D0F7DUL;
@@ -192,42 +210,26 @@ static void hw_scan_start(void) {
     DMA2->S[4].FCR  = 0;
     DMA2->S[4].CR   = bsrr_cr;
 
-    /* Enable all 5 DMA2 streams */
+    /* Atomic DMA + ADC + TIM1 launch so USB IRQ cannot split stream arming and CEN */
+    __asm volatile("cpsid i");
     DMA2->S[0].CR |= 1UL;
     DMA2->S[5].CR |= 1UL;
     DMA2->S[1].CR |= 1UL;
     DMA2->S[2].CR |= 1UL;
     DMA2->S[4].CR |= 1UL;
 
-    /* Arm ADC1+2+3 for TIM1_CC3 rising-edge hardware trigger (EXTEN=01, EXTSEL=2) */
-    ADC1->SR = 0;
-    ADC2->SR = 0;
-    ADC3->SR = 0;
+    /* Arm ADC1+2+3 for TIM1_CC3 rising-edge HW trigger (OC3REF is already HIGH -> no spurious edge) */
+    ADC1->SR  = 0;
+    ADC2->SR  = 0;
+    ADC3->SR  = 0;
     ADC1->CR2 = (1UL << 28) | (2UL << 24) | (1UL << 0);
-
-    /* Configure TIM1 @ 168 MHz:
-       CNT=0 (UP) -> GPIOA, CNT=1 (CC1/2/4) -> GPIOB/C/D, CNT=settle_ticks (CC3 PWM2 rise) -> ADC1 */
-    TIM1->PSC   = 0;
-    TIM1->RCR   = 0;
-    TIM1->ARR   = period_ticks - 1U;
-    TIM1->CCR1  = 1U;
-    TIM1->CCR2  = 1U;
-    TIM1->CCR3  = settle_ticks;
-    TIM1->CCR4  = 1U;
-    TIM1->CCMR1 = 0;
-    TIM1->CCMR2 = (7UL << 4);  /* OC3M = PWM Mode 2: LOW while CNT < CCR3, rises HIGH at CNT == CCR3 */
-    TIM1->CCER  = (1UL << 8);  /* CC3E = 1 */
-    TIM1->BDTR  = (1UL << 15); /* MOE = 1 */
-    TIM1->EGR   = 1UL;         /* UG: load shadow registers */
-    TIM1->CNT   = period_ticks - 1U; /* First tick wraps ARR->0 so UP fires Col 0 first! */
-    TIM1->SR    = 0;
-    TIM1->DIER  = (1UL << 8) | (1UL << 9) | (1UL << 10) | (1UL << 12); /* UDE | CC1DE | CC2DE | CC4DE */
 
     g_proc_col   = 0;
     g_col_cnt    = 0;
     g_any_acc    = 0;
     g_hw_running = 1;
-    TIM1->CR1    = 1UL; /* CEN = 1 */
+    TIM1->CR1    = 1UL; /* CEN = 1: first tick wraps ARR->0 -> Col 0 selected, settles, then CC3 rises */
+    __asm volatile("cpsie i");
 }
 
 static inline uint8_t dma_current_col(void) {
@@ -483,7 +485,6 @@ void scanner_calibrate_top(void) {
             k->pressed    = 0;
             k->tr_idx     = 0;
             k->up_streak  = 0;
-            k->dn_streak  = 0;
             for (uint8_t h = 0; h < 8U; h++) k->tr_hist[h] = 0;
             key_update_inv_span(k);
         }
@@ -534,12 +535,13 @@ static __attribute__((noinline)) void update_key(key_state_t *k, uint16_t raw_q4
                           ? ((d_q4 < 0) ? (uint32_t)(-d_q4) : 0UL)
                           : ((d_q4 > 0) ? (uint32_t)d_q4    : 0UL);
         if (do_drift) {
-            if (step_q4 >= -32 && step_q4 <= 32 && d_q4 >= -640 && d_q4 <= 640) {
+            /* Narrow thermal-only drift window (+-12 ADC counts) so lightly resting fingers never shift rest */
+            if (step_q4 >= -24 && step_q4 <= 24 && d_q4 >= -192 && d_q4 <= 192) {
                 k->drift_acc += d_q4;
-                if (k->drift_acc >= 512) {
+                if (k->drift_acc >= 2048) {
                     k->cal_top_q4++;
                     k->drift_acc = 0;
-                } else if (k->drift_acc <= -512) {
+                } else if (k->drift_acc <= -2048) {
                     k->cal_top_q4--;
                     k->drift_acc = 0;
                 }
@@ -551,7 +553,6 @@ static __attribute__((noinline)) void update_key(key_state_t *k, uint16_t raw_q4
             if (k->travel != 0U) {
                 k->travel    = 0;
                 k->up_streak = 0;
-                k->dn_streak = 0;
                 for (uint8_t h = 0; h < 8U; h++) k->tr_hist[h] = 0;
             }
             return;
@@ -628,11 +629,6 @@ static __attribute__((noinline)) void update_key(key_state_t *k, uint16_t raw_q4
     } else {
         k->up_streak = 0;
     }
-    if (tr >= prev_tr) {
-        if (k->dn_streak < 255U) k->dn_streak++;
-    } else {
-        k->dn_streak = 0;
-    }
 
     /* 5. Top deadzone */
     if (tr <= g_cfg.top_dz) {
@@ -675,17 +671,17 @@ static __attribute__((noinline)) void update_key(key_state_t *k, uint16_t raw_q4
         return;
     }
 
-    /* Inflection-Point Rapid Trigger ("Snap-Release" / "Snap-Press", toggleable via g_cfg.snap_rt):
-       Requires BOTH halves of the ~0.50 ms window to move >= 0.02 mm (>= 0.04 mm total,
-       2x above measured 0.02 mm flex/rebound) with zero direction reversal. */
+    /* Inflection-Point Snap-Release (toggleable via g_cfg.snap_rt):
+       Release-only (never fabricates presses!). Requires BOTH halves of the ~0.50 ms window
+       to lift >= 0.03 mm (>= 0.06 mm total, 3x above flex/rebound) with zero reversal. */
     uint8_t min_streak = (uint8_t)((half << 1) - 1U);
     if (k->pressed) {
         if (tr > k->rt_ref) {
             k->rt_ref = tr;
         } else {
             uint32_t lifted = (uint32_t)(k->rt_ref - tr);
-            uint8_t  snap_up = (g_cfg.snap_rt && rtr > 5U && lifted >= 4UL && k->up_streak >= min_streak &&
-                                tr_old >= (uint16_t)(tr_mid + 2U) && tr_mid >= (uint16_t)(tr + 2U));
+            uint8_t  snap_up = (g_cfg.snap_rt && rtr > 6U && lifted >= 6UL && k->up_streak >= min_streak &&
+                                tr_old >= (uint16_t)(tr_mid + 3U) && tr_mid >= (uint16_t)(tr + 3U));
             if (lifted >= rtr || snap_up) {
                 set_key_state(k, 0, guard_scans);
                 if (!k->pressed) k->rt_ref = tr;
@@ -694,14 +690,9 @@ static __attribute__((noinline)) void update_key(key_state_t *k, uint16_t raw_q4
     } else {
         if (tr < k->rt_ref) {
             k->rt_ref = tr;
-        } else {
-            uint32_t pushed = (uint32_t)(tr - k->rt_ref);
-            uint8_t  snap_dn = (g_cfg.snap_rt && rtp > 5U && pushed >= 4UL && k->dn_streak >= min_streak &&
-                                tr >= (uint16_t)(tr_mid + 2U) && tr_mid >= (uint16_t)(tr_old + 2U));
-            if (pushed >= rtp || snap_dn) {
-                set_key_state(k, 1, guard_scans);
-                if (k->pressed) k->rt_ref = tr;
-            }
+        } else if ((uint32_t)(tr - k->rt_ref) >= rtp) {
+            set_key_state(k, 1, guard_scans);
+            if (k->pressed) k->rt_ref = tr;
         }
     }
 }

@@ -46,9 +46,8 @@ typedef struct {
     uint8_t  polarity;      /* 0 = normal (press lowers ADC), 1 = inverted (press raises ADC) */
     uint8_t  tr_idx;        /* Ring index into 8-scan travel history for Snap-Release velocity */
     uint8_t  up_streak;     /* Consecutive non-increasing travel scans (monotonic lift) */
-    uint8_t  dn_streak;     /* Consecutive non-decreasing travel scans (monotonic press) */
-    uint8_t  _pad;
-    uint16_t tr_hist[8];    /* Last 8 travel samples (0.01 mm, 0.50 ms window @ 16 kHz) */
+    uint16_t _pad;
+    uint16_t tr_hist[8];    /* Last 8 travel samples (0.01 mm, ~0.50 ms window) */
 } key_state_t;
 
 extern cfw_config_t g_cfg;
