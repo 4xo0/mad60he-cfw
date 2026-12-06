@@ -5,7 +5,7 @@
 #include "flash_store.h"
 
 #define CFW_VER_MAJ 3
-#define CFW_VER_MIN 8
+#define CFW_VER_MIN 9
 
 static uint8_t g_flash_loaded = 0;
 
@@ -15,6 +15,7 @@ static void handle_vendor_cmd(const uint8_t req[32]) {
 
     /* Compatible with tools/flash.py: [0x96, 0x96, *, 0x96] -> jump to bootloader */
     if (req[0] == 0x96U && req[1] == 0x96U && req[3] == 0x96U) {
+        scanner_pause();
         bootloader_jump();
     }
 
@@ -52,6 +53,7 @@ static void handle_vendor_cmd(const uint8_t req[32]) {
         rep[27] = (uint8_t)(g_vdda_mv >> 8);
         rep[28] = (uint8_t)((uint16_t)g_temp_c10 & 0xFFU);
         rep[29] = (uint8_t)((uint16_t)g_temp_c10 >> 8);
+        rep[30] = g_cfg.snap_rt;
         usb_vendor_tx(rep);
     } else if (cmd == 0x02U) {
         uint8_t start = req[1];
@@ -93,7 +95,11 @@ static void handle_vendor_cmd(const uint8_t req[32]) {
             timing_changed = 1;
         }
         if (timing_changed) scanner_apply_adc_timing();
-        if (req[14] <= 20U) g_cfg.chatter_ms = req[14];
+        if (req[14] <= 20U) {
+            g_cfg.chatter_ms = req[14];
+            scanner_update_timing_cache();
+        }
+        g_cfg.snap_rt = req[15] ? 1U : 0U;
         g_matrix_dirty = 1;
         rep[0] = 0x03U;
         rep[1] = 0x01U;
@@ -246,41 +252,43 @@ int main(void) {
     usb_hs_init();
     scanner_init();
 
-    uint8_t def_settle = g_cfg.settle_us;
-    uint8_t def_smp    = g_cfg.adc_smp;
     if (flash_store_load()) {
         g_flash_loaded = 1;
         scanner_apply_adc_timing();
-        if (g_cfg.settle_us != def_settle || g_cfg.adc_smp != def_smp) {
-            scanner_calibrate_top();
-        } else {
-            scanner_recompute_inv_spans();
-        }
     }
+    /* Single boot calibration using the final loaded ADC/settle timing */
+    scanner_calibrate_top();
+    scanner_update_timing_cache();
 
     uint8_t prev_rep[16] = {0};
     uint8_t cur_rep[16]  = {0};
     bool    tx_pending   = false;
+    bool    was_cfg      = false;
     uint32_t scans = 0;
     uint32_t t_sec = DWT_CYCCNT;
 
     while (1) {
-        scanner_poll();
-        scans++;
-
-        if ((uint32_t)(DWT_CYCCNT - t_sec) >= SYSCLK_HZ) {
-            g_scan_hz = scans;
-            scans = 0;
-            t_sec = DWT_CYCCNT;
-            /* Only sample VREFINT/Temp when zero keys are pressed (0 us gameplay jitter!) */
-            if (!g_cal_mode) {
-                uint8_t any = 0;
-                for (int i = 0; i < 16; i++) any |= cur_rep[i];
-                if (any == 0U) scanner_sample_env(0U);
+        if (scanner_poll_col()) {
+            scans++;
+            if ((uint32_t)(DWT_CYCCNT - t_sec) >= SYSCLK_HZ) {
+                g_scan_hz = scans;
+                scans = 0;
+                t_sec = DWT_CYCCNT;
+                scanner_update_timing_cache();
+                /* Only sample VREFINT/Temp when zero physical keys are pressed (0 us gameplay jitter!) */
+                if (!g_cal_mode && !g_any_pressed) {
+                    scanner_sample_env(0U);
+                }
             }
         }
 
         if (usb_hs_configured()) {
+            if (!was_cfg) {
+                was_cfg = true;
+                for (int i = 0; i < 16; i++) prev_rep[i] = 0;
+                tx_pending     = false;
+                g_matrix_dirty = 1;
+            }
             if (g_matrix_dirty) {
                 g_matrix_dirty = 0;
                 scanner_build_nkro_report(cur_rep);
@@ -295,6 +303,8 @@ int main(void) {
                 usb_vendor_rx_read(req);
                 handle_vendor_cmd(req);
             }
+        } else {
+            was_cfg = false;
         }
     }
 }

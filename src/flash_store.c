@@ -47,19 +47,49 @@ static bool slot_is_erased(uint32_t addr) {
 }
 
 static void apply_cfg(const cfw_config_t *src) {
-    uint8_t cur_sandbox = g_cfg.sandbox;
     g_cfg = *src;
-#if SANDBOX_DEFAULT
-    g_cfg.sandbox = cur_sandbox;
-#else
-    (void)cur_sandbox;
-#endif
+    g_cfg.sandbox       = SANDBOX_DEFAULT;
+    g_cfg.rt_enable     = g_cfg.rt_enable ? 1U : 0U;
+    if (g_cfg.actuation < 5U) g_cfg.actuation = 5U;
+    else if (g_cfg.actuation > 390U) g_cfg.actuation = 390U;
+    if (g_cfg.rt_press < 1U) g_cfg.rt_press = 1U;
+    else if (g_cfg.rt_press > 200U) g_cfg.rt_press = 200U;
+    if (g_cfg.rt_release < 1U) g_cfg.rt_release = 1U;
+    else if (g_cfg.rt_release > 200U) g_cfg.rt_release = 200U;
+    g_cfg.rt_continuous = g_cfg.rt_continuous ? 1U : 0U;
+    g_cfg.socd_ad       = g_cfg.socd_ad ? 1U : 0U;
+    if (g_cfg.ema_shift > 3U) g_cfg.ema_shift = 3U;
+    if (g_cfg.top_dz > 50U) g_cfg.top_dz = 50U;
+    g_cfg.curve_mode    = g_cfg.curve_mode ? 1U : 0U;
+    if (g_cfg.settle_us > 10U) g_cfg.settle_us = 2U;
+    if (g_cfg.adc_smp > 3U) g_cfg.adc_smp = 1U;
+    if (g_cfg.chatter_ms > 20U) g_cfg.chatter_ms = 20U;
+    g_cfg.snap_rt       = g_cfg.snap_rt ? 1U : 0U;
+}
+
+static void apply_cfg_v5(const cfw_config_v5_t *src) {
+    cfw_config_t tmp;
+    tmp.sandbox       = src->sandbox;
+    tmp.rt_enable     = src->rt_enable;
+    tmp.actuation     = src->actuation;
+    tmp.rt_press      = src->rt_press;
+    tmp.rt_release    = src->rt_release;
+    tmp.rt_continuous = src->rt_continuous;
+    tmp.socd_ad       = src->socd_ad;
+    tmp.ema_shift     = src->ema_shift;
+    tmp.top_dz        = src->top_dz;
+    tmp.curve_mode    = src->curve_mode;
+    tmp.settle_us     = src->settle_us;
+    tmp.adc_smp       = src->adc_smp;
+    tmp.chatter_ms    = src->chatter_ms;
+    tmp.snap_rt       = 0U;
+    apply_cfg(&tmp);
 }
 
 bool flash_store_load(void) {
     flash_flush_dcache();
 
-    /* 1. Scan all 128 append-log slots for the newest valid v5 record */
+    /* 1. Scan all 128 append-log slots for the newest valid v6 record */
     const flash_blob_t *best = 0;
     for (uint32_t s = 0; s < FLASH_SLOT_COUNT; s++) {
         const flash_blob_t *b = (const flash_blob_t *)(FLASH_CFG_ADDR + s * FLASH_SLOT_SIZE);
@@ -90,7 +120,38 @@ bool flash_store_load(void) {
         return true;
     }
 
-    /* 2. Fallback migration from legacy v4 / v3 record at slot 0 */
+    /* 2. Seamless migration from newest v5 append-log record */
+    const flash_blob_v5_t *best5 = 0;
+    for (uint32_t s = 0; s < FLASH_SLOT_COUNT; s++) {
+        const flash_blob_v5_t *b = (const flash_blob_v5_t *)(FLASH_CFG_ADDR + s * FLASH_SLOT_SIZE);
+        if (b->magic != FLASH_CFG_MAGIC || b->version != 5U) continue;
+        if (crc32_calc((const uint8_t *)b, sizeof(flash_blob_v5_t) - 4U) != b->crc32) continue;
+        if (!best5 || b->seq >= best5->seq) best5 = b;
+    }
+
+    if (best5) {
+        g_last_seq = best5->seq;
+        apply_cfg_v5(&best5->cfg);
+        for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
+            for (uint8_t c = 0; c < MATRIX_COLS; c++) {
+                uint8_t idx = (uint8_t)(r * MATRIX_COLS + c);
+                key_state_t *k = &g_keys[r][c];
+                if (best5->cal_span[idx] >= 200U && best5->cal_span[idx] <= 2200U) {
+                    k->cal_span = best5->cal_span[idx];
+                }
+                k->cal_ok   = best5->cal_ok[idx] ? 1U : 0U;
+                k->polarity = best5->polarity[idx] ? 1U : 0U;
+                k->act_ovr  = best5->key_act[idx];
+                k->rt_p_ovr = best5->key_rt_p[idx];
+                k->rt_r_ovr = best5->key_rt_r[idx];
+                g_keymap[0][r][c] = best5->keymap[0][idx];
+                g_keymap[1][r][c] = best5->keymap[1][idx];
+            }
+        }
+        return true;
+    }
+
+    /* 3. Fallback migration from legacy v4 / v3 record at slot 0 */
     const flash_blob_v4_t *v4 = (const flash_blob_v4_t *)FLASH_CFG_ADDR;
     if (v4->magic != FLASH_CFG_MAGIC) return false;
     bool has_cal_ok = false;
@@ -105,7 +166,7 @@ bool flash_store_load(void) {
     }
 
     g_last_seq = 0;
-    apply_cfg(&v4->cfg);
+    apply_cfg_v5(&v4->cfg);
     for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
         for (uint8_t c = 0; c < MATRIX_COLS; c++) {
             uint8_t idx = (uint8_t)(r * MATRIX_COLS + c);
@@ -141,7 +202,7 @@ bool flash_store_save(void) {
         for (uint8_t c = 0; c < MATRIX_COLS; c++) {
             uint8_t idx = (uint8_t)(r * MATRIX_COLS + c);
             const key_state_t *k = &g_keys[r][c];
-            blob.cal_top[idx]   = k->cal_top;
+            blob.cal_top[idx]   = (uint16_t)((k->cal_top_q4 + 8U) >> 4);
             blob.cal_span[idx]  = k->cal_span;
             blob.key_act[idx]   = k->act_ovr;
             blob.key_rt_p[idx]  = k->rt_p_ovr;

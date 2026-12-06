@@ -52,7 +52,7 @@ def cmd_info(dev):
         f"FW: {magic} v{r[4]}.{r[5]:02d} | Flash={flash_kb} KB (saved={r[23]}) | Scan={scan_hz} Hz (settle={r[21]}us, smp={smp_map.get(r[22], r[22])}){env_str}\n"
         f"  sandbox={r[6]}  rt={r[7]}  actuation={act*0.01:.2f}mm  "
         f"rt_press={r[10]*0.01:.2f}mm  rt_rel={r[11]*0.01:.2f}mm  "
-        f"rt_cont={r[12]}  socd_ad={r[13]}  ema={r[14]}  top_dz={r[15]*0.01:.2f}mm  curve={curve}  chatter={r[25]*0.5:.1f}ms"
+        f"rt_cont={r[12]}  socd_ad={r[13]}  snap_rt={r[30]}  ema={r[14]}  top_dz={r[15]*0.01:.2f}mm  curve={curve}  chatter={r[25]*0.5:.1f}ms"
     )
     return r
 
@@ -128,6 +128,7 @@ def main():
     ps.add_argument("--settle", type=int)
     ps.add_argument("--smp", type=int)
     ps.add_argument("--chatter", type=float)
+    ps.add_argument("--snap", type=int)
     args = ap.parse_args()
 
     dev = open_vendor()
@@ -177,7 +178,8 @@ def main():
             settle = cur[21] if args.settle is None else args.settle
             smp = cur[22] if args.smp is None else args.smp
             chatter = cur[25] if args.chatter is None else int(round(args.chatter * 2))
-            req = struct.pack("<BBBHBBBBBBBBBB", 0x03, sandbox, rt, act, rtp, rtr, rtc, socd, ema, tdz, curve, settle, smp, chatter)
+            snap = cur[30] if args.snap is None else args.snap
+            req = struct.pack("<BBBHBBBBBBBBBBB", 0x03, sandbox, rt, act, rtp, rtr, rtc, socd, ema, tdz, curve, settle, smp, chatter, snap)
             xfer(dev, req)
             cmd_info(dev)
     finally:

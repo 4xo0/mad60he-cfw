@@ -269,6 +269,10 @@ void OTG_HS_IRQHandler(void) {
         USB_OTG_G->GINTSTS = (1UL << 12);
         g_configured = false;
         g_ep_in_busy[0] = g_ep_in_busy[1] = g_ep_in_busy[2] = false;
+        g_ep0_tx_ptr = 0;
+        g_ep0_tx_rem = 0;
+        g_ep0_wait_out_data = false;
+        g_vendor_rx_flag = false;
         USB_OTG_D->DCFG &= ~(0x7FUL << 4);
         USB_OTG_G->GRXFSIZ    = 128UL;
         USB_OTG_G->DIEPTXF0   = (64UL << 16) | 128UL;
@@ -349,7 +353,8 @@ void OTG_HS_IRQHandler(void) {
             uint32_t o2 = USB_OTG_OUT(2)->INT;
             USB_OTG_OUT(2)->INT = o2;
             if (o2 & (1UL << 0)) { /* XFRC */
-                ep2_arm_out();
+                /* Defer re-arm when a valid packet is unread so USB NAKs bursts safely */
+                if (!g_vendor_rx_flag) ep2_arm_out();
             }
         }
     }
@@ -456,13 +461,19 @@ void usb_vendor_rx_read(uint8_t out[32]) {
     __asm volatile("cpsid i");
     for (int i = 0; i < 32; i++) out[i] = g_vendor_rx_buf[i];
     g_vendor_rx_flag = false;
+    if (g_configured) ep2_arm_out();
     __asm volatile("cpsie i");
 }
 
 bool usb_vendor_tx(const uint8_t data[32]) {
-    if (!g_configured || g_ep_in_busy[2]) return false;
+    if (!g_configured) return false;
+    /* Wait briefly (~2 ms max) if previous EP2 IN reply is still finishing */
+    uint32_t t0 = DWT_CYCCNT;
+    while (g_ep_in_busy[2]) {
+        if (!g_configured || (uint32_t)(DWT_CYCCNT - t0) >= (2000UL * CYCLES_US)) return false;
+    }
     __asm volatile("cpsid i");
-    if (g_ep_in_busy[2]) { __asm volatile("cpsie i"); return false; }
+    if (!g_configured || g_ep_in_busy[2]) { __asm volatile("cpsie i"); return false; }
     g_ep_in_busy[2] = true;
     ep_in_write(2, data, 32);
     __asm volatile("cpsie i");

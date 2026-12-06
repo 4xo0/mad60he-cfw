@@ -21,6 +21,7 @@ cfw_config_t g_cfg = {
     .settle_us     = 2,     /* 2 us zero-crosstalk mux settle (overlapped with CPU!) */
     .adc_smp       = 1,     /* 15 cycles @ 21 MHz */
     .chatter_ms    = 4,     /* 2.0 ms eager chatter guard (0 ms press/release lag) */
+    .snap_rt       = 0,     /* Snap-Release inflection-point RT (toggleable) */
 };
 
 /* Hot scanner state placed in 64 KB zero-wait-state CCM RAM (0x10000000):
@@ -34,8 +35,12 @@ CCM_BSS static uint16_t g_hall_lut_ccm[1024];
 uint32_t    g_scan_hz = 12000;
 uint8_t     g_cal_mode = 0;
 uint8_t     g_matrix_dirty = 1;
+uint8_t     g_any_pressed = 0;
 uint16_t    g_vdda_mv = 3300;
 int16_t     g_temp_c10 = 250;
+
+static uint16_t g_guard_scans = 24;
+static uint8_t  g_snap_half   = 3; /* half-window in scans (~0.25 ms -> full ~0.50 ms) */
 
 static uint16_t g_vdda_boot_mv = 0;
 static uint8_t  g_vdda_unstable = 0;
@@ -76,7 +81,7 @@ static const col_pin_t g_cols[MATRIX_COLS] = {
      - DMA2_Stream0 (ADC1)     -> g_dma_ring[14][12] circular! */
 #define ADC_DMA_LEN   12U
 #define ADC_RING_LEN  (MATRIX_COLS * ADC_DMA_LEN)
-static uint16_t g_dma_ring[MATRIX_COLS][ADC_DMA_LEN];
+static volatile uint16_t g_dma_ring[MATRIX_COLS][ADC_DMA_LEN];
 
 static uint32_t g_bsrr_a[MATRIX_COLS];
 static uint32_t g_bsrr_b[MATRIX_COLS];
@@ -84,6 +89,10 @@ static uint32_t g_bsrr_c[MATRIX_COLS];
 static uint32_t g_bsrr_d[MATRIX_COLS];
 static uint8_t  g_hw_running = 0;
 static uint8_t  g_proc_col   = 0;
+static uint8_t  g_drift_div  = 0;
+static uint8_t  g_col_cnt    = 0;
+static uint8_t  g_any_acc    = 0;
+static uint8_t  g_do_drift   = 0;
 
 #define PA_COLS_MASK ((1UL<<8)|(1UL<<9)|(1UL<<10)|(1UL<<11)|(1UL<<12)|(1UL<<15))
 #define PB_COLS_MASK ((1UL<<3)|(1UL<<4)|(1UL<<5)|(1UL<<6))
@@ -215,6 +224,8 @@ static void hw_scan_start(void) {
     TIM1->DIER  = (1UL << 8) | (1UL << 9) | (1UL << 10) | (1UL << 12); /* UDE | CC1DE | CC2DE | CC4DE */
 
     g_proc_col   = 0;
+    g_col_cnt    = 0;
+    g_any_acc    = 0;
     g_hw_running = 1;
     TIM1->CR1    = 1UL; /* CEN = 1 */
 }
@@ -226,9 +237,13 @@ static inline uint8_t dma_current_col(void) {
 }
 
 static inline void wait_col_ready(uint8_t c) {
+    uint32_t hi = ADC_RING_LEN - (uint32_t)c * ADC_DMA_LEN;
+    uint32_t lo = hi - ADC_DMA_LEN;
     for (uint32_t t = 0; t < 200000UL; t++) {
-        if (dma_current_col() != c) break;
+        uint32_t rem = DMA2->S[0].NDTR;
+        if (!(rem > lo && rem <= hi)) break;
     }
+    __asm volatile("" ::: "memory");
 }
 
 void scanner_pause(void) {
@@ -239,7 +254,7 @@ void scanner_resume(void) {
     if (!g_hw_running) hw_scan_start();
 }
 
-static inline void unpack_rows_q4(const uint16_t *src, uint16_t out_q4[MATRIX_ROWS]) {
+static inline void unpack_rows_q4(const volatile uint16_t *src, uint16_t out_q4[MATRIX_ROWS]) {
     out_q4[0] = (uint16_t)((src[3] + src[9]) << 3);
     out_q4[1] = (uint16_t)((src[1] + src[7]) << 3);
     out_q4[2] = (uint16_t)((src[2] + src[5] + src[8] + src[11]) << 2);
@@ -268,6 +283,16 @@ void scanner_recompute_inv_spans(void) {
     for (uint8_t r = 0; r < MATRIX_ROWS; r++)
         for (uint8_t c = 0; c < MATRIX_COLS; c++)
             key_update_inv_span(&g_keys[r][c]);
+}
+
+void scanner_update_timing_cache(void) {
+    uint32_t hz = (g_scan_hz > 1000UL) ? g_scan_hz : 12000UL;
+    g_guard_scans = (uint16_t)((g_cfg.chatter_ms * hz) / 2000UL); /* 0.5 ms units */
+    /* Keep Snap-Release velocity window ~0.50 ms regardless of scan rate (half = 2..4 scans) */
+    uint32_t half = (hz + 2000UL) / 4000UL;
+    if (half < 2UL) half = 2UL;
+    if (half > 4UL) half = 4UL;
+    g_snap_half = (uint8_t)half;
 }
 
 void scanner_apply_adc_timing(void) {
@@ -328,8 +353,7 @@ void scanner_init(void) {
 
     scanner_sample_env(1U);
     scanner_reset_keymap();
-    hw_scan_start();
-    scanner_calibrate_top();
+    scanner_update_timing_cache();
 }
 
 static uint16_t adc1_read_internal(uint32_t ch) {
@@ -437,8 +461,6 @@ void scanner_calibrate_top(void) {
             }
         }
     }
-    g_proc_col = 0;
-
     for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
         for (uint8_t c = 0; c < MATRIX_COLS; c++) {
             uint16_t base_q4 = (uint16_t)((acc[r][c] + (N / 2U)) / N);
@@ -452,7 +474,6 @@ void scanner_calibrate_top(void) {
             k->m0         = base_q4;
             k->m1         = base_q4;
             k->filt_q4    = base_q4;
-            k->cal_top    = base;
             k->cal_top_q4 = base_q4;
             k->drift_acc  = 0;
             k->guard_cnt  = 0;
@@ -460,9 +481,17 @@ void scanner_calibrate_top(void) {
             k->rt_ref     = 0;
             k->rt_active  = 0;
             k->pressed    = 0;
+            k->tr_idx     = 0;
+            k->up_streak  = 0;
+            k->dn_streak  = 0;
+            for (uint8_t h = 0; h < 8U; h++) k->tr_hist[h] = 0;
             key_update_inv_span(k);
         }
     }
+    g_proc_col     = dma_current_col();
+    g_col_cnt      = 0;
+    g_any_acc      = 0;
+    g_any_pressed  = 0;
     g_matrix_dirty = 1;
 }
 
@@ -509,11 +538,9 @@ static __attribute__((noinline)) void update_key(key_state_t *k, uint16_t raw_q4
                 k->drift_acc += d_q4;
                 if (k->drift_acc >= 512) {
                     k->cal_top_q4++;
-                    k->cal_top = (uint16_t)((k->cal_top_q4 + 8U) >> 4);
                     k->drift_acc = 0;
                 } else if (k->drift_acc <= -512) {
                     k->cal_top_q4--;
-                    k->cal_top = (uint16_t)((k->cal_top_q4 + 8U) >> 4);
                     k->drift_acc = 0;
                 }
             } else {
@@ -521,7 +548,12 @@ static __attribute__((noinline)) void update_key(key_state_t *k, uint16_t raw_q4
             }
         }
         if (delta_q4 <= REST_FLOOR_Q4) {
-            k->travel = 0;
+            if (k->travel != 0U) {
+                k->travel    = 0;
+                k->up_streak = 0;
+                k->dn_streak = 0;
+                for (uint8_t h = 0; h < 8U; h++) k->tr_hist[h] = 0;
+            }
             return;
         }
     }
@@ -580,7 +612,27 @@ static __attribute__((noinline)) void update_key(key_state_t *k, uint16_t raw_q4
         tr = (uint16_t)((norm_q4 * 400UL + 8192UL) >> 14);
         if (tr > 400U) tr = 400U;
     }
+    uint16_t prev_tr = k->travel;
     k->travel = tr;
+
+    /* Scan-rate-independent ~0.50 ms two-half-window velocity & monotonicity tracking */
+    uint8_t  half   = g_snap_half;
+    uint8_t  h_idx  = k->tr_idx;
+    uint16_t tr_mid = k->tr_hist[(uint8_t)((h_idx - half) & 7U)];
+    uint16_t tr_old = k->tr_hist[(uint8_t)((h_idx - (uint8_t)(half << 1)) & 7U)];
+    k->tr_hist[h_idx] = tr;
+    k->tr_idx         = (uint8_t)((h_idx + 1U) & 7U);
+
+    if (tr <= prev_tr) {
+        if (k->up_streak < 255U) k->up_streak++;
+    } else {
+        k->up_streak = 0;
+    }
+    if (tr >= prev_tr) {
+        if (k->dn_streak < 255U) k->dn_streak++;
+    } else {
+        k->dn_streak = 0;
+    }
 
     /* 5. Top deadzone */
     if (tr <= g_cfg.top_dz) {
@@ -623,62 +675,70 @@ static __attribute__((noinline)) void update_key(key_state_t *k, uint16_t raw_q4
         return;
     }
 
+    /* Inflection-Point Rapid Trigger ("Snap-Release" / "Snap-Press", toggleable via g_cfg.snap_rt):
+       Requires BOTH halves of the ~0.50 ms window to move >= 0.02 mm (>= 0.04 mm total,
+       2x above measured 0.02 mm flex/rebound) with zero direction reversal. */
+    uint8_t min_streak = (uint8_t)((half << 1) - 1U);
     if (k->pressed) {
         if (tr > k->rt_ref) {
             k->rt_ref = tr;
-        } else if ((uint32_t)(k->rt_ref - tr) >= rtr) {
-            set_key_state(k, 0, guard_scans);
-            if (!k->pressed) k->rt_ref = tr;
+        } else {
+            uint32_t lifted = (uint32_t)(k->rt_ref - tr);
+            uint8_t  snap_up = (g_cfg.snap_rt && rtr > 5U && lifted >= 4UL && k->up_streak >= min_streak &&
+                                tr_old >= (uint16_t)(tr_mid + 2U) && tr_mid >= (uint16_t)(tr + 2U));
+            if (lifted >= rtr || snap_up) {
+                set_key_state(k, 0, guard_scans);
+                if (!k->pressed) k->rt_ref = tr;
+            }
         }
     } else {
         if (tr < k->rt_ref) {
             k->rt_ref = tr;
-        } else if ((uint32_t)(tr - k->rt_ref) >= rtp) {
-            set_key_state(k, 1, guard_scans);
-            if (k->pressed) k->rt_ref = tr;
+        } else {
+            uint32_t pushed = (uint32_t)(tr - k->rt_ref);
+            uint8_t  snap_dn = (g_cfg.snap_rt && rtp > 5U && pushed >= 4UL && k->dn_streak >= min_streak &&
+                                tr >= (uint16_t)(tr_mid + 2U) && tr_mid >= (uint16_t)(tr_old + 2U));
+            if (pushed >= rtp || snap_dn) {
+                set_key_state(k, 1, guard_scans);
+                if (k->pressed) k->rt_ref = tr;
+            }
         }
     }
 }
 
-/* 100% hardware-autonomous scan consumer:
-   TIM1 + 5 DMA2 streams continuously mux columns, settle to 6 ns precision,
-   trigger Triple Simultaneous ADC, and stream 14x12 samples into g_dma_ring.
-   CPU simply drains completed columns in lockstep from CCM RAM! */
-static uint8_t g_drift_div = 0;
-
-void scanner_poll(void) {
-    uint32_t hz = (g_scan_hz > 1000UL) ? g_scan_hz : 12000UL;
-    uint16_t guard_scans = (uint16_t)((g_cfg.chatter_ms * hz) / 2000UL); /* 0.5 ms units */
-    uint8_t  do_drift    = (((++g_drift_div & 7U) == 0U) && !g_vdda_unstable) ? 1U : 0U;
-
-    for (uint8_t i = 0; i < MATRIX_COLS; i++) {
-        uint8_t c = g_proc_col;
-        wait_col_ready(c);
-        uint16_t rows_q4[MATRIX_ROWS];
-        unpack_rows_q4(g_dma_ring[c], rows_q4);
-        for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
-            if (keymap_l0[r][c] == 0x00U) continue;
-            update_key(&g_keys[r][c], rows_q4[r], guard_scans, do_drift);
-        }
-        g_proc_col = (c + 1U < MATRIX_COLS) ? (uint8_t)(c + 1U) : 0U;
+/* 100% hardware-autonomous per-column scan consumer:
+   Processes ONE completed column and returns immediately so main() can flush
+   USB EP1 IN within ~2 us (shaving 30-75 us off early columns like Z/X/A/S/D).
+   Returns true once every 14 columns (one full matrix scan completed). */
+bool scanner_poll_col(void) {
+    if (g_col_cnt == 0U) {
+        g_do_drift = (((++g_drift_div & 7U) == 0U) && !g_vdda_unstable) ? 1U : 0U;
+        g_any_acc  = 0U;
     }
 
-    /* Keymap-aware A (0x04) / D (0x07) SOCD edge tracking */
-    if (g_cfg.socd_ad) {
-        uint8_t a = 0, d = 0;
-        for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
-            for (uint8_t c = 0; c < MATRIX_COLS; c++) {
-                if (!g_keys[r][c].pressed) continue;
-                uint8_t kc = g_keymap[0][r][c];
-                if (kc == 0x04U) a = 1;
-                else if (kc == 0x07U) d = 1;
-            }
-        }
-        if (a && !g_prev_a) { g_socd_last = 1; g_matrix_dirty = 1; }
-        if (d && !g_prev_d) { g_socd_last = 2; g_matrix_dirty = 1; }
-        g_prev_a = a;
-        g_prev_d = d;
+    uint8_t c = g_proc_col;
+    wait_col_ready(c);
+    uint16_t rows_q4[MATRIX_ROWS];
+    unpack_rows_q4(g_dma_ring[c], rows_q4);
+
+    uint16_t guard_scans = g_guard_scans;
+    uint8_t  do_drift    = g_do_drift;
+    uint8_t  any         = g_any_acc;
+    for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
+        if (keymap_l0[r][c] == 0x00U) continue;
+        key_state_t *k = &g_keys[r][c];
+        update_key(k, rows_q4[r], guard_scans, do_drift);
+        any |= k->pressed;
     }
+    g_any_acc  = any;
+    g_proc_col = (c + 1U < MATRIX_COLS) ? (uint8_t)(c + 1U) : 0U;
+
+    if (++g_col_cnt >= MATRIX_COLS) {
+        g_col_cnt     = 0U;
+        g_any_pressed = any;
+        return true;
+    }
+    return false;
 }
 
 void scanner_build_nkro_report(uint8_t report[16]) {
@@ -714,14 +774,21 @@ void scanner_build_nkro_report(uint8_t report[16]) {
         }
     }
 
-    /* Keymap-aware A/D SOCD suppression on final HID bitmap */
+    /* Keymap- & layer-aware A/D SOCD edge tracking + suppression (0 cycles when idle) */
     if (g_cfg.socd_ad) {
         uint8_t has_a = (report[1 + (0x04U >> 3)] & (1U << (0x04U & 7U))) != 0;
         uint8_t has_d = (report[1 + (0x07U >> 3)] & (1U << (0x07U & 7U))) != 0;
+        if (has_a && !g_prev_a) g_socd_last = 1;
+        if (has_d && !g_prev_d) g_socd_last = 2;
+        g_prev_a = has_a;
+        g_prev_d = has_d;
         if (has_a && has_d) {
             if (g_socd_last == 2U) report[1 + (0x04U >> 3)] &= (uint8_t)~(1U << (0x04U & 7U));
             else if (g_socd_last == 1U) report[1 + (0x07U >> 3)] &= (uint8_t)~(1U << (0x07U & 7U));
         }
+    } else {
+        g_prev_a = 0;
+        g_prev_d = 0;
     }
     report[0] = mods;
 }
