@@ -62,15 +62,182 @@ static const col_pin_t g_cols[MATRIX_COLS] = {
     { GPIOB,  5 }, { GPIOB,  6 },
 };
 
-/* Triple Regular Simultaneous ADC DMA buffer (4 slots x 3 ADCs = 12 halfwords/col):
+/* Triple Regular Simultaneous ADC DMA ring buffer (14 cols x 4 slots x 3 ADCs = 168 halfwords):
      Slot 0: [0]=R4_a(PA7), [1]=R1_a(PA2), [2]=R2_a(PA0)
      Slot 1: [3]=R0_a(PA3), [4]=R3_a(PA1), [5]=R2_b(PA0)
      Slot 2: [6]=R4_b(PA7), [7]=R1_b(PA2), [8]=R2_c(PA0)
      Slot 3: [9]=R0_b(PA3), [10]=R3_b(PA1), [11]=R2_d(PA0)
-   Gives 2x hardware oversampling on R0, R1, R3 (Z/X), R4 and 4x on R2 (ASDF),
-   fed directly into Q4 fixed-point to keep the extra sub-LSB resolution bits! */
-#define ADC_DMA_LEN 12U
-static uint16_t g_dma_buf[2][ADC_DMA_LEN];
+   Driven 100% autonomously in hardware by TIM1 + 5 DMA2 streams:
+     - DMA2_Stream5 (TIM1_UP)  -> GPIOA->BSRR
+     - DMA2_Stream1 (TIM1_CH1) -> GPIOB->BSRR
+     - DMA2_Stream2 (TIM1_CH2) -> GPIOC->BSRR
+     - DMA2_Stream4 (TIM1_CH4) -> GPIOD->BSRR
+     - TIM1_CC3 (PWM2 rising edge @ settle_us) -> ADC1+2+3 HW trigger
+     - DMA2_Stream0 (ADC1)     -> g_dma_ring[14][12] circular! */
+#define ADC_DMA_LEN   12U
+#define ADC_RING_LEN  (MATRIX_COLS * ADC_DMA_LEN)
+static uint16_t g_dma_ring[MATRIX_COLS][ADC_DMA_LEN];
+
+static uint32_t g_bsrr_a[MATRIX_COLS];
+static uint32_t g_bsrr_b[MATRIX_COLS];
+static uint32_t g_bsrr_c[MATRIX_COLS];
+static uint32_t g_bsrr_d[MATRIX_COLS];
+static uint8_t  g_hw_running = 0;
+static uint8_t  g_proc_col   = 0;
+
+#define PA_COLS_MASK ((1UL<<8)|(1UL<<9)|(1UL<<10)|(1UL<<11)|(1UL<<12)|(1UL<<15))
+#define PB_COLS_MASK ((1UL<<3)|(1UL<<4)|(1UL<<5)|(1UL<<6))
+#define PC_COLS_MASK ((1UL<<10)|(1UL<<11)|(1UL<<12))
+#define PD_COLS_MASK (1UL<<2)
+
+static void build_bsrr_tables(void) {
+    for (uint8_t c = 0; c < MATRIX_COLS; c++) {
+        uint32_t a = PA_COLS_MASK;
+        uint32_t b = PB_COLS_MASK;
+        uint32_t pc = PC_COLS_MASK;
+        uint32_t d = PD_COLS_MASK;
+        uint32_t pin_bit = (1UL << g_cols[c].pin);
+        uint32_t rst_bit = (1UL << (g_cols[c].pin + 16U));
+        if (g_cols[c].port == GPIOA)      a  = (a  & ~pin_bit) | rst_bit;
+        else if (g_cols[c].port == GPIOB) b  = (b  & ~pin_bit) | rst_bit;
+        else if (g_cols[c].port == GPIOC) pc = (pc & ~pin_bit) | rst_bit;
+        else if (g_cols[c].port == GPIOD) d  = (d  & ~pin_bit) | rst_bit;
+        g_bsrr_a[c] = a;
+        g_bsrr_b[c] = b;
+        g_bsrr_c[c] = pc;
+        g_bsrr_d[c] = d;
+    }
+}
+
+static inline void deselect_all_cols(void) {
+    GPIOA->BSRR = PA_COLS_MASK;
+    GPIOB->BSRR = PB_COLS_MASK;
+    GPIOC->BSRR = PC_COLS_MASK;
+    GPIOD->BSRR = PD_COLS_MASK;
+}
+
+static inline void dma2_stop_stream(uint8_t s) {
+    DMA2->S[s].CR &= ~1UL;
+    while (DMA2->S[s].CR & 1UL) {}
+}
+
+static void hw_scan_stop(void) {
+    TIM1->CR1  = 0;
+    TIM1->DIER = 0;
+    ADC1->CR2  = (1UL << 0); /* disable HW trigger, keep ADON */
+    delay_us(20);
+    dma2_stop_stream(0);
+    dma2_stop_stream(1);
+    dma2_stop_stream(2);
+    dma2_stop_stream(4);
+    dma2_stop_stream(5);
+    deselect_all_cols();
+    g_hw_running = 0;
+}
+
+static void hw_scan_start(void) {
+    static const uint16_t smp_adc_ticks[4] = { 480U, 864U, 1280U, 2176U }; /* 4 slots * (smp+12) * 8 */
+    uint8_t  smp          = (g_cfg.adc_smp <= 3U) ? g_cfg.adc_smp : 1U;
+    uint32_t settle_ticks = (uint32_t)g_cfg.settle_us * CYCLES_US;
+    if (settle_ticks < 24U) settle_ticks = 24U; /* safely after CCR1/2/4 = 1 */
+    uint32_t period_ticks = settle_ticks + (uint32_t)smp_adc_ticks[smp] + 80U;
+    if (period_ticks < 750U) period_ticks = 750U; /* 16.000 kHz cap so CPU always keeps up */
+
+    hw_scan_stop();
+
+    /* Clear all DMA2 flags */
+    DMA2->LIFCR = 0x0F7D0F7DUL;
+    DMA2->HIFCR = 0x0F7D0F7DUL;
+
+    /* Stream 0 (Ch0, ADC1): 16-bit P->M circular into g_dma_ring[14][12] */
+    DMA2->S[0].PAR  = (uint32_t)&ADC_COMMON->CDR;
+    DMA2->S[0].M0AR = (uint32_t)g_dma_ring;
+    DMA2->S[0].NDTR = ADC_RING_LEN;
+    DMA2->S[0].FCR  = 0;
+    DMA2->S[0].CR   = (0UL << 25) | (3UL << 16) | (1UL << 13) | (1UL << 11) | (1UL << 10) | (1UL << 8);
+
+    /* Streams 5, 1, 2, 4 (Ch6, TIM1 UP/CH1/CH2/CH4): 32-bit M->P circular to GPIO BSRR */
+    const uint32_t bsrr_cr = (6UL << 25) | (2UL << 16) | (2UL << 13) | (2UL << 11) | (1UL << 10) | (1UL << 8) | (1UL << 6);
+
+    DMA2->S[5].PAR  = (uint32_t)&GPIOA->BSRR;
+    DMA2->S[5].M0AR = (uint32_t)g_bsrr_a;
+    DMA2->S[5].NDTR = MATRIX_COLS;
+    DMA2->S[5].FCR  = 0;
+    DMA2->S[5].CR   = bsrr_cr;
+
+    DMA2->S[1].PAR  = (uint32_t)&GPIOB->BSRR;
+    DMA2->S[1].M0AR = (uint32_t)g_bsrr_b;
+    DMA2->S[1].NDTR = MATRIX_COLS;
+    DMA2->S[1].FCR  = 0;
+    DMA2->S[1].CR   = bsrr_cr;
+
+    DMA2->S[2].PAR  = (uint32_t)&GPIOC->BSRR;
+    DMA2->S[2].M0AR = (uint32_t)g_bsrr_c;
+    DMA2->S[2].NDTR = MATRIX_COLS;
+    DMA2->S[2].FCR  = 0;
+    DMA2->S[2].CR   = bsrr_cr;
+
+    DMA2->S[4].PAR  = (uint32_t)&GPIOD->BSRR;
+    DMA2->S[4].M0AR = (uint32_t)g_bsrr_d;
+    DMA2->S[4].NDTR = MATRIX_COLS;
+    DMA2->S[4].FCR  = 0;
+    DMA2->S[4].CR   = bsrr_cr;
+
+    /* Enable all 5 DMA2 streams */
+    DMA2->S[0].CR |= 1UL;
+    DMA2->S[5].CR |= 1UL;
+    DMA2->S[1].CR |= 1UL;
+    DMA2->S[2].CR |= 1UL;
+    DMA2->S[4].CR |= 1UL;
+
+    /* Arm ADC1+2+3 for TIM1_CC3 rising-edge hardware trigger (EXTEN=01, EXTSEL=2) */
+    ADC1->SR = 0;
+    ADC2->SR = 0;
+    ADC3->SR = 0;
+    ADC1->CR2 = (1UL << 28) | (2UL << 24) | (1UL << 0);
+
+    /* Configure TIM1 @ 168 MHz:
+       CNT=0 (UP) -> GPIOA, CNT=1 (CC1/2/4) -> GPIOB/C/D, CNT=settle_ticks (CC3 PWM2 rise) -> ADC1 */
+    TIM1->PSC   = 0;
+    TIM1->RCR   = 0;
+    TIM1->ARR   = period_ticks - 1U;
+    TIM1->CCR1  = 1U;
+    TIM1->CCR2  = 1U;
+    TIM1->CCR3  = settle_ticks;
+    TIM1->CCR4  = 1U;
+    TIM1->CCMR1 = 0;
+    TIM1->CCMR2 = (7UL << 4);  /* OC3M = PWM Mode 2: LOW while CNT < CCR3, rises HIGH at CNT == CCR3 */
+    TIM1->CCER  = (1UL << 8);  /* CC3E = 1 */
+    TIM1->BDTR  = (1UL << 15); /* MOE = 1 */
+    TIM1->EGR   = 1UL;         /* UG: load shadow registers */
+    TIM1->CNT   = period_ticks - 1U; /* First tick wraps ARR->0 so UP fires Col 0 first! */
+    TIM1->SR    = 0;
+    TIM1->DIER  = (1UL << 8) | (1UL << 9) | (1UL << 10) | (1UL << 12); /* UDE | CC1DE | CC2DE | CC4DE */
+
+    g_proc_col   = 0;
+    g_hw_running = 1;
+    TIM1->CR1    = 1UL; /* CEN = 1 */
+}
+
+static inline uint8_t dma_current_col(void) {
+    uint32_t rem = DMA2->S[0].NDTR;
+    uint32_t done = (rem >= ADC_RING_LEN) ? 0UL : (ADC_RING_LEN - rem);
+    return (uint8_t)(done / ADC_DMA_LEN);
+}
+
+static inline void wait_col_ready(uint8_t c) {
+    for (uint32_t t = 0; t < 200000UL; t++) {
+        if (dma_current_col() != c) break;
+    }
+}
+
+void scanner_pause(void) {
+    if (g_hw_running) hw_scan_stop();
+}
+
+void scanner_resume(void) {
+    if (!g_hw_running) hw_scan_start();
+}
 
 static inline void unpack_rows_q4(const uint16_t *src, uint16_t out_q4[MATRIX_ROWS]) {
     out_q4[0] = (uint16_t)((src[3] + src[9]) << 3);
@@ -104,6 +271,8 @@ void scanner_recompute_inv_spans(void) {
 }
 
 void scanner_apply_adc_timing(void) {
+    uint8_t was_running = g_hw_running;
+    if (was_running) hw_scan_stop();
     uint32_t smp = g_cfg.adc_smp <= 3U ? g_cfg.adc_smp : 1U;
     uint32_t smpr2 = (smp << 0) | (smp << 3) | (smp << 6) | (smp << 9) | (smp << 21);
     ADC1->SMPR1 = 0;
@@ -112,43 +281,16 @@ void scanner_apply_adc_timing(void) {
     ADC1->SMPR2 = smpr2;
     ADC2->SMPR2 = smpr2;
     ADC3->SMPR2 = smpr2;
-}
-
-static inline void select_col(uint8_t c) {
-    g_cols[c].port->BSRR = (1UL << (g_cols[c].pin + 16U));
-}
-
-static inline void deselect_col(uint8_t c) {
-    g_cols[c].port->BSRR = (1UL << g_cols[c].pin);
-}
-
-static inline void launch_dma(uint8_t buf_idx) {
-    DMA2->S[0].CR &= ~1UL;
-    while (DMA2->S[0].CR & 1UL) {}
-    DMA2->LIFCR = 0x3DUL;
-    DMA2->S[0].M0AR = (uint32_t)g_dma_buf[buf_idx];
-    DMA2->S[0].NDTR = ADC_DMA_LEN;
-    DMA2->S[0].CR |= 1UL;
-
-    ADC1->SR = 0;
-    ADC2->SR = 0;
-    ADC3->SR = 0;
-    ADC1->CR2 |= (1UL << 30); /* SWSTART triggers ADC1+ADC2+ADC3 simultaneously */
-}
-
-static inline void finish_col_dma(uint8_t c) {
-    for (uint32_t t = 0; t < 50000UL; t++) {
-        if (DMA2->LISR & (1UL << 5)) break;
-    }
-    DMA2->S[0].CR &= ~1UL;
-    deselect_col(c);
+    if (was_running) hw_scan_start();
 }
 
 void scanner_init(void) {
-    /* Enable ADC1, ADC2, ADC3 and DMA2 clocks */
-    RCC->APB2ENR |= (1UL << 8) | (1UL << 9) | (1UL << 10);
+    /* Enable TIM1, ADC1, ADC2, ADC3 and DMA2 clocks */
+    RCC->APB2ENR |= (1UL << 0) | (1UL << 8) | (1UL << 9) | (1UL << 10);
     RCC->AHB1ENR |= (1UL << 22);
     (void)RCC->AHB1ENR;
+
+    build_bsrr_tables();
 
     /* ADCPRE=DIV4 (21 MHz), TSVREFE=1 (keep internal VREFINT/Temp warm),
        DMA Mode 1 (16-bit CDR), DDS=1, MULTI=0x16 (Triple Regular Simultaneous) */
@@ -174,14 +316,6 @@ void scanner_init(void) {
     ADC3->SQR2 = 0;
     ADC3->SQR3 = (0UL << 0) | (0UL << 5) | (0UL << 10) | (0UL << 15);
 
-    /* DMA2 Stream 0 Ch0: 16-bit reads from ADC_COMMON->CDR */
-    DMA2->S[0].CR = 0;
-    while (DMA2->S[0].CR & 1UL) {}
-    DMA2->S[0].PAR  = (uint32_t)&ADC_COMMON->CDR;
-    DMA2->S[0].M0AR = (uint32_t)g_dma_buf[0];
-    DMA2->S[0].FCR  = 0;
-    DMA2->S[0].CR   = (1UL << 13) | (1UL << 11) | (1UL << 10);
-
     ADC1->CR2 = (1UL << 0); /* ADON */
     ADC2->CR2 = (1UL << 0); /* ADON */
     ADC3->CR2 = (1UL << 0); /* ADON */
@@ -194,6 +328,7 @@ void scanner_init(void) {
 
     scanner_sample_env(1U);
     scanner_reset_keymap();
+    hw_scan_start();
     scanner_calibrate_top();
 }
 
@@ -212,6 +347,9 @@ static uint16_t adc1_read_internal(uint32_t ch) {
 static uint8_t g_env_phase = 0;
 
 void scanner_sample_env(uint8_t full) {
+    uint8_t was_running = g_hw_running;
+    if (was_running) hw_scan_stop();
+
     uint32_t saved_ccr   = ADC_COMMON->CCR;
     uint32_t saved_cr1   = ADC1->CR1;
     uint32_t saved_sqr1  = ADC1->SQR1;
@@ -240,6 +378,8 @@ void scanner_sample_env(uint8_t full) {
     ADC1->SQR1      = saved_sqr1;
     ADC1->CR1       = saved_cr1;
     ADC_COMMON->CCR = saved_ccr;
+
+    if (was_running) hw_scan_start();
 
     if (vref_raw > 500U && vref_raw < 3500U) {
         uint16_t vref_cal = *(const uint16_t *)0x1FFF7A2AUL;
@@ -277,29 +417,27 @@ void scanner_calibrate_top(void) {
         for (uint8_t c = 0; c < MATRIX_COLS; c++)
             acc[r][c] = 0;
 
+    /* Calibrate using the exact autonomous TIM1 + 5x DMA2 hardware scanner! */
+    hw_scan_start();
+
     for (int w = 0; w < 16; w++) {
         for (uint8_t c = 0; c < MATRIX_COLS; c++) {
-            select_col(c);
-            if (g_cfg.settle_us > 0) delay_us(g_cfg.settle_us);
-            launch_dma(0);
-            finish_col_dma(c);
+            wait_col_ready(c);
         }
     }
 
     const uint32_t N = 64;
     for (uint32_t i = 0; i < N; i++) {
         for (uint8_t c = 0; c < MATRIX_COLS; c++) {
-            select_col(c);
-            if (g_cfg.settle_us > 0) delay_us(g_cfg.settle_us);
-            launch_dma(0);
-            finish_col_dma(c);
+            wait_col_ready(c);
             uint16_t rows_q4[MATRIX_ROWS];
-            unpack_rows_q4(g_dma_buf[0], rows_q4);
+            unpack_rows_q4(g_dma_ring[c], rows_q4);
             for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
                 acc[r][c] += rows_q4[r];
             }
         }
     }
+    g_proc_col = 0;
 
     for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
         for (uint8_t c = 0; c < MATRIX_COLS; c++) {
@@ -502,51 +640,27 @@ static __attribute__((noinline)) void update_key(key_state_t *k, uint16_t raw_q4
     }
 }
 
-/* Zero-stall pipelined scan: overlaps BOTH mux settle AND Triple Simultaneous ADC DMA
-   of col (c+1) with CPU processing of col c, firing DMA as soon as settle_us elapses */
+/* 100% hardware-autonomous scan consumer:
+   TIM1 + 5 DMA2 streams continuously mux columns, settle to 6 ns precision,
+   trigger Triple Simultaneous ADC, and stream 14x12 samples into g_dma_ring.
+   CPU simply drains completed columns in lockstep from CCM RAM! */
 static uint8_t g_drift_div = 0;
 
 void scanner_poll(void) {
-    uint32_t hz = (g_scan_hz > 1000UL) ? g_scan_hz : 10000UL;
+    uint32_t hz = (g_scan_hz > 1000UL) ? g_scan_hz : 12000UL;
     uint16_t guard_scans = (uint16_t)((g_cfg.chatter_ms * hz) / 2000UL); /* 0.5 ms units */
-    uint32_t settle_cyc  = (uint32_t)g_cfg.settle_us * CYCLES_US;
     uint8_t  do_drift    = (((++g_drift_div & 7U) == 0U) && !g_vdda_unstable) ? 1U : 0U;
 
-    select_col(0);
-    if (settle_cyc > 0U) delay_cycles(settle_cyc);
-    launch_dma(0);
-
-    for (uint8_t c = 0; c < MATRIX_COLS; c++) {
-        finish_col_dma(c);
-        uint8_t  has_next = (uint8_t)(c + 1U < MATRIX_COLS);
-        uint8_t  next_buf = (uint8_t)((c + 1U) & 1U);
-        uint32_t t_sel    = 0;
-        uint8_t  launched = 0;
-        if (has_next) {
-            select_col((uint8_t)(c + 1U));
-            if (settle_cyc == 0U) {
-                launch_dma(next_buf);
-                launched = 1;
-            } else {
-                t_sel = DWT_CYCCNT;
-            }
-        }
-
+    for (uint8_t i = 0; i < MATRIX_COLS; i++) {
+        uint8_t c = g_proc_col;
+        wait_col_ready(c);
         uint16_t rows_q4[MATRIX_ROWS];
-        unpack_rows_q4(g_dma_buf[c & 1U], rows_q4);
+        unpack_rows_q4(g_dma_ring[c], rows_q4);
         for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
-            if (has_next && !launched && (uint32_t)(DWT_CYCCNT - t_sel) >= settle_cyc) {
-                launch_dma(next_buf);
-                launched = 1;
-            }
             if (keymap_l0[r][c] == 0x00U) continue;
             update_key(&g_keys[r][c], rows_q4[r], guard_scans, do_drift);
         }
-
-        if (has_next && !launched) {
-            while ((uint32_t)(DWT_CYCCNT - t_sel) < settle_cyc) {}
-            launch_dma(next_buf);
-        }
+        g_proc_col = (c + 1U < MATRIX_COLS) ? (uint8_t)(c + 1U) : 0U;
     }
 
     /* Keymap-aware A (0x04) / D (0x07) SOCD edge tracking */

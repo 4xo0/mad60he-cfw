@@ -21,8 +21,8 @@ Hardware map for the MADLIONS MAD60 HE Standard (no RGB, USB `0x373B:0x1053`, bo
 - Runs at 480 Mbps High-Speed with `bInterval = 1` (125 us = 8000 Hz) on EP1 IN (16-byte NKRO keyboard) and EP2 IN/OUT (32-byte vendor HID `0xFF60/0x61`).
 
 ## Hall-Effect Matrix (5x14, 61 physical keys)
-- 14 active-low column outputs (idle high): `PA8, PA9, PA10, PA11, PA12, PA15, PC10, PC11, PC12, PD2, PB3, PB4, PB5, PB6`.
-- 5 analog row inputs scanned in 4 slots (`L=3`, 12 halfwords/col) via **Triple Regular Simultaneous ADC** (`ADC1+ADC2+ADC3`, `ADC_COMMON->CCR` `MULTI=0x16`, DMA Mode 1 from `ADC_COMMON->CDR` via `DMA2_Stream0` at 21 MHz ADCCLK):
+- 14 active-low column outputs driven **100% autonomously in hardware** by `TIM1` (168 MHz) + 4 circular `DMA2` streams (`Stream 5` `TIM1_UP` -> `GPIOA->BSRR`, `Stream 1` `TIM1_CH1` -> `GPIOB->BSRR`, `Stream 2` `TIM1_CH2` -> `GPIOC->BSRR`, `Stream 4` `TIM1_CH4` -> `GPIOD->BSRR`). `TIM1_CC3` (PWM Mode 2 rising edge at exact `settle_us`) hardware-triggers `ADC1+2+3` (`EXTSEL=2`, 6 ns precision): `PA8, PA9, PA10, PA11, PA12, PA15, PC10, PC11, PC12, PD2, PB3, PB4, PB5, PB6`.
+- 5 analog row inputs scanned in 4 slots (`L=3`, 12 halfwords/col, 168-halfword circular ring via `DMA2_Stream0`) via **Triple Regular Simultaneous ADC** (`ADC1+ADC2+ADC3`, `ADC_COMMON->CCR` `MULTI=0x16`, DMA Mode 1 from `ADC_COMMON->CDR` at 21 MHz ADCCLK):
   - Slots 0 & 2: `ADC1=PA7` (CH7, R4), `ADC2=PA2` (CH2, R1), `ADC3=PA0` (CH0, R2)
   - Slots 1 & 3: `ADC1=PA3` (CH3, R0), `ADC2=PA1` (CH1, R3), `ADC3=PA0` (CH0, R2)
   - Gives 2x hardware oversampling on R0, R1, R3, R4 and 4x on R2 (`ASDF`), fed directly into Q4 fixed-point with linear Hall LUT interpolation.

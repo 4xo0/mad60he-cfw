@@ -61,5 +61,7 @@ void scanner_apply_adc_timing(void);
 void scanner_recompute_inv_spans(void);
 void scanner_calibrate_top(void);
 void scanner_sample_env(uint8_t full);
+void scanner_pause(void);
+void scanner_resume(void);
 void scanner_poll(void);
 void scanner_build_nkro_report(uint8_t report[16]);

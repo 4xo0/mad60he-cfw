@@ -5,7 +5,7 @@
 #include "flash_store.h"
 
 #define CFW_VER_MAJ 3
-#define CFW_VER_MIN 7
+#define CFW_VER_MIN 8
 
 static uint8_t g_flash_loaded = 0;
 
@@ -83,11 +83,16 @@ static void handle_vendor_cmd(const uint8_t req[32]) {
         g_cfg.ema_shift     = req[9] <= 3U ? req[9] : 3U;
         if (req[10] <= 50U) g_cfg.top_dz = req[10];
         g_cfg.curve_mode    = req[11] ? 1U : 0U;
-        if (req[12] <= 10U) g_cfg.settle_us = req[12];
-        if (req[13] <= 3U) {
-            g_cfg.adc_smp = req[13];
-            scanner_apply_adc_timing();
+        uint8_t timing_changed = 0;
+        if (req[12] <= 10U && req[12] != g_cfg.settle_us) {
+            g_cfg.settle_us = req[12];
+            timing_changed = 1;
         }
+        if (req[13] <= 3U && req[13] != g_cfg.adc_smp) {
+            g_cfg.adc_smp = req[13];
+            timing_changed = 1;
+        }
+        if (timing_changed) scanner_apply_adc_timing();
         if (req[14] <= 20U) g_cfg.chatter_ms = req[14];
         g_matrix_dirty = 1;
         rep[0] = 0x03U;
@@ -99,7 +104,9 @@ static void handle_vendor_cmd(const uint8_t req[32]) {
         rep[1] = 0x01U;
         usb_vendor_tx(rep);
     } else if (cmd == 0x05U) {
+        scanner_pause();
         bool ok = flash_store_save();
+        scanner_resume();
         if (ok) g_flash_loaded = 1;
         rep[0] = 0x05U;
         rep[1] = ok ? 1U : 0U;
