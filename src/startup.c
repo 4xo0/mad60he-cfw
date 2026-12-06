@@ -1,6 +1,6 @@
 #include "stm32f405.h"
 
-extern uint32_t _estack, _sidata, _sdata, _edata, _sbss, _ebss;
+extern uint32_t _estack, _sidata, _sdata, _edata, _sbss, _ebss, _sccm, _eccm;
 extern int main(void);
 
 void Default_Handler(void) {
@@ -27,6 +27,14 @@ void Reset_Handler(void) {
     /* Zero .bss */
     dst = &_sbss;
     while (dst < &_ebss) {
+        *dst++ = 0;
+    }
+
+    /* Enable 64 KB CCM RAM clock (RCC_AHB1ENR bit 20) and zero .ccm_bss */
+    RCC->AHB1ENR |= (1UL << 20);
+    (void)RCC->AHB1ENR;
+    dst = &_sccm;
+    while (dst < &_eccm) {
         *dst++ = 0;
     }
 

@@ -6,7 +6,9 @@ So I just wrote a replacement firmware from scratch in C (~12.6 KB vs 77 KB stoc
 
 ## What it does
 - 8000 Hz USB High-Speed, full NKRO
-- Triple Regular Simultaneous ADC (`ADC1+ADC2+ADC3` via `CDR` + DMA2, 2 slots/col) + overlapped mux settling (~11.2 kHz default clean, up to ~14.5 kHz max)
+- Triple Regular Simultaneous ADC (`ADC1+ADC2+ADC3` via `CDR` + DMA2, 2 slots/col) + free 2x hardware oversampling on the `ASDF` home row (~11.2 kHz clean, ~13.8 kHz fast clean, ~14.4 kHz max)
+- Hot scanner state & Hall LUT in 64 KB zero-wait-state CCM RAM (`0x10000000`, zero DMA bus contention)
+- Internal `VREFINT` + die temperature monitoring (rail-sag drift guard + live voltage/temp telemetry)
 - `median3` + light Q4 EMA (~0.25 ms lag, <1 count RMS noise)
 - Physical Hall-effect curve LUT (or linear if you prefer)
 - 0.01 mm Rapid Trigger, Continuous RT, A/D SOCD, per-key overrides

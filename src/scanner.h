@@ -50,11 +50,14 @@ extern uint8_t      g_keymap[2][MATRIX_ROWS][MATRIX_COLS];
 extern uint32_t     g_scan_hz;
 extern uint8_t      g_cal_mode;
 extern uint8_t      g_matrix_dirty;
+extern uint16_t     g_vdda_mv;
+extern int16_t      g_temp_c10;
 
 void scanner_init(void);
 void scanner_reset_keymap(void);
 void scanner_apply_adc_timing(void);
 void scanner_recompute_inv_spans(void);
 void scanner_calibrate_top(void);
+void scanner_sample_env(void);
 void scanner_poll(void);
 void scanner_build_nkro_report(uint8_t report[16]);

@@ -5,7 +5,7 @@
 #include "flash_store.h"
 
 #define CFW_VER_MAJ 3
-#define CFW_VER_MIN 5
+#define CFW_VER_MIN 6
 
 static uint8_t g_flash_loaded = 0;
 
@@ -48,6 +48,10 @@ static void handle_vendor_cmd(const uint8_t req[32]) {
         rep[23] = g_flash_loaded;
         rep[24] = g_cal_mode;
         rep[25] = g_cfg.chatter_ms;
+        rep[26] = (uint8_t)(g_vdda_mv & 0xFFU);
+        rep[27] = (uint8_t)(g_vdda_mv >> 8);
+        rep[28] = (uint8_t)((uint16_t)g_temp_c10 & 0xFFU);
+        rep[29] = (uint8_t)((uint16_t)g_temp_c10 >> 8);
         usb_vendor_tx(rep);
     } else if (cmd == 0x02U) {
         uint8_t start = req[1];
@@ -261,6 +265,7 @@ int main(void) {
             g_scan_hz = scans;
             scans = 0;
             t_sec = DWT_CYCCNT;
+            scanner_sample_env();
         }
 
         if (usb_hs_configured()) {

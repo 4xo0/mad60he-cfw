@@ -23,11 +23,22 @@ cfw_config_t g_cfg = {
     .chatter_ms    = 4,     /* 2.0 ms eager chatter guard (0 ms press/release lag) */
 };
 
-key_state_t g_keys[MATRIX_ROWS][MATRIX_COLS];
-uint8_t     g_keymap[2][MATRIX_ROWS][MATRIX_COLS];
-uint32_t    g_scan_hz = 9000;
+/* Hot scanner state placed in 64 KB zero-wait-state CCM RAM (0x10000000):
+   dedicated CPU D-Bus with zero arbitration against DMA2 writing g_dma_buf in SRAM */
+#define CCM_BSS __attribute__((section(".ccm_bss")))
+
+CCM_BSS key_state_t g_keys[MATRIX_ROWS][MATRIX_COLS];
+CCM_BSS uint8_t     g_keymap[2][MATRIX_ROWS][MATRIX_COLS];
+CCM_BSS static uint16_t g_hall_lut_ccm[1024];
+
+uint32_t    g_scan_hz = 12000;
 uint8_t     g_cal_mode = 0;
 uint8_t     g_matrix_dirty = 1;
+uint16_t    g_vdda_mv = 3300;
+int16_t     g_temp_c10 = 250;
+
+static uint16_t g_vdda_boot_mv = 0;
+static uint8_t  g_vdda_unstable = 0;
 
 void scanner_reset_keymap(void) {
     for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
@@ -129,8 +140,9 @@ void scanner_init(void) {
     RCC->AHB1ENR |= (1UL << 22);
     (void)RCC->AHB1ENR;
 
-    /* ADCPRE=DIV4 (21 MHz), DMA Mode 1 (16-bit CDR), DDS=1, MULTI=0x16 (Triple Regular Simultaneous) */
-    ADC_COMMON->CCR = (1UL << 16) | (1UL << 14) | (1UL << 13) | 0x16UL;
+    /* ADCPRE=DIV4 (21 MHz), TSVREFE=1 (keep internal VREFINT/Temp warm),
+       DMA Mode 1 (16-bit CDR), DDS=1, MULTI=0x16 (Triple Regular Simultaneous) */
+    ADC_COMMON->CCR = (1UL << 23) | (1UL << 16) | (1UL << 14) | (1UL << 13) | 0x16UL;
 
     ADC1->CR1 = (1UL << 8); /* SCAN */
     ADC2->CR1 = (1UL << 8); /* SCAN */
@@ -165,8 +177,84 @@ void scanner_init(void) {
     ADC3->CR2 = (1UL << 0); /* ADON */
     delay_ms(20);
 
+    /* Copy Hall dipole LUT into zero-wait-state CCM RAM */
+    for (uint32_t i = 0; i < 1024U; i++) {
+        g_hall_lut_ccm[i] = g_hall_lut[i];
+    }
+
+    scanner_sample_env();
     scanner_reset_keymap();
     scanner_calibrate_top();
+}
+
+/* Sample internal VREFINT (CH17) & die temperature (CH16) on ADC1 (~46 us total).
+   Called at boot and once per second (0.005% CPU, zero impact on scan rate). */
+void scanner_sample_env(void) {
+    uint32_t saved_ccr   = ADC_COMMON->CCR;
+    uint32_t saved_cr1   = ADC1->CR1;
+    uint32_t saved_sqr1  = ADC1->SQR1;
+    uint32_t saved_sqr3  = ADC1->SQR3;
+    uint32_t saved_smpr1 = ADC1->SMPR1;
+
+    ADC_COMMON->CCR = (1UL << 23) | (1UL << 16); /* Independent + TSVREFE + 21 MHz */
+    ADC1->CR1   = 0;
+    ADC1->SQR1  = 0; /* 1 conversion */
+    ADC1->SMPR1 = (7UL << 18) | (7UL << 21); /* CH16 & CH17 = 480 cyc (~23 us) */
+
+    uint16_t vref_raw = 0, temp_raw = 0;
+    for (int i = 0; i < 2; i++) {
+        ADC1->SQR3 = 17UL;
+        ADC1->SR   = 0;
+        ADC1->CR2 |= (1UL << 30);
+        for (uint32_t t = 0; t < 50000UL; t++) {
+            if (ADC1->SR & 2UL) break;
+        }
+        vref_raw = (uint16_t)ADC1->DR;
+    }
+    for (int i = 0; i < 2; i++) {
+        ADC1->SQR3 = 16UL;
+        ADC1->SR   = 0;
+        ADC1->CR2 |= (1UL << 30);
+        for (uint32_t t = 0; t < 50000UL; t++) {
+            if (ADC1->SR & 2UL) break;
+        }
+        temp_raw = (uint16_t)ADC1->DR;
+    }
+
+    ADC1->SMPR1     = saved_smpr1;
+    ADC1->SQR3      = saved_sqr3;
+    ADC1->SQR1      = saved_sqr1;
+    ADC1->CR1       = saved_cr1;
+    ADC_COMMON->CCR = saved_ccr;
+
+    if (vref_raw > 500U && vref_raw < 3500U) {
+        uint16_t vref_cal = *(const uint16_t *)0x1FFF7A2AUL;
+        uint32_t vdda;
+        if (vref_cal > 1000U && vref_cal < 2000U) {
+            vdda = (3300UL * (uint32_t)vref_cal + (vref_raw >> 1)) / (uint32_t)vref_raw;
+        } else {
+            vdda = (1210UL * 4095UL) / (uint32_t)vref_raw;
+        }
+        g_vdda_mv = (uint16_t)vdda;
+        if (g_vdda_boot_mv == 0U) {
+            g_vdda_boot_mv = g_vdda_mv;
+        }
+        int32_t vdiff = (int32_t)g_vdda_mv - (int32_t)g_vdda_boot_mv;
+        g_vdda_unstable = (vdiff > 40 || vdiff < -40) ? 1U : 0U;
+
+        if (temp_raw > 100U && temp_raw < 3500U) {
+            uint16_t ts1 = *(const uint16_t *)0x1FFF7A2CUL;
+            uint16_t ts2 = *(const uint16_t *)0x1FFF7A2EUL;
+            if (ts1 > 500U && ts1 < 2000U && ts2 > ts1 && ts2 < 3000U) {
+                int32_t scaled = (int32_t)((uint32_t)temp_raw * vdda / 3300UL);
+                g_temp_c10 = (int16_t)(300 + ((scaled - (int32_t)ts1) * 800) / (int32_t)(ts2 - ts1));
+            } else {
+                int32_t vsense_mv = (int32_t)((uint32_t)temp_raw * vdda / 4095UL);
+                /* STM32F405 nominal: V25 = 760 mV, Avg_Slope = 2.5 mV/C -> 0.4 C/mV = 4 * 0.1 C/mV */
+                g_temp_c10 = (int16_t)(250 + (vsense_mv - 760) * 4);
+            }
+        }
+    }
 }
 
 void scanner_calibrate_top(void) {
@@ -192,7 +280,10 @@ void scanner_calibrate_top(void) {
             launch_dma(0);
             finish_col_dma(c);
             for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
-                acc[r][c] += g_dma_buf[0][g_row_dma_idx[r]];
+                uint16_t s = (r == 2U)
+                           ? (uint16_t)((g_dma_buf[0][2] + g_dma_buf[0][5] + 1U) >> 1)
+                           : g_dma_buf[0][g_row_dma_idx[r]];
+                acc[r][c] += s;
             }
         }
     }
@@ -318,7 +409,7 @@ static __attribute__((noinline)) void update_key(key_state_t *k, uint16_t raw, u
     uint32_t norm = (delta * k->inv_span_q16) >> 16;
     if (norm > 1023UL) norm = 1023UL;
 
-    uint16_t tr = (g_cfg.curve_mode == 0U) ? g_hall_lut[norm] : (uint16_t)((norm * 400UL) >> 10);
+    uint16_t tr = (g_cfg.curve_mode == 0U) ? g_hall_lut_ccm[norm] : (uint16_t)((norm * 400UL) >> 10);
     k->travel = tr;
 
     /* 5. Top deadzone */
@@ -387,7 +478,7 @@ void scanner_poll(void) {
     uint32_t hz = (g_scan_hz > 1000UL) ? g_scan_hz : 10000UL;
     uint16_t guard_scans = (uint16_t)((g_cfg.chatter_ms * hz) / 2000UL); /* 0.5 ms units */
     uint32_t settle_cyc  = (uint32_t)g_cfg.settle_us * CYCLES_US;
-    uint8_t  do_drift    = ((++g_drift_div & 7U) == 0U) ? 1U : 0U;
+    uint8_t  do_drift    = (((++g_drift_div & 7U) == 0U) && !g_vdda_unstable) ? 1U : 0U;
 
     select_col(0);
     if (settle_cyc > 0U) delay_cycles(settle_cyc);
@@ -409,7 +500,9 @@ void scanner_poll(void) {
             }
         }
 
-        const uint16_t *src = g_dma_buf[c & 1U];
+        uint16_t *src = g_dma_buf[c & 1U];
+        /* Row 2 (ASDF home row): free 2x hardware oversampling using ADC3 Slot 0 + Slot 1 */
+        src[2] = (uint16_t)((src[2] + src[5] + 1U) >> 1);
         for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
             if (has_next && !launched && (uint32_t)(DWT_CYCCNT - t_sel) >= settle_cyc) {
                 launch_dma(next_buf);

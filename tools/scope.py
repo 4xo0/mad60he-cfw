@@ -44,10 +44,12 @@ def cmd_info(dev):
     magic = r[1:4].decode("ascii", errors="replace")
     act = struct.unpack_from("<H", r, 8)[0]
     flash_kb, scan_hz = struct.unpack_from("<HH", r, 16)
+    vdda_mv, temp_c10 = struct.unpack_from("<Hh", r, 26)
     curve = "HallLUT" if r[20] == 0 else "Linear"
     smp_map = {0: "3cyc", 1: "15cyc", 2: "28cyc", 3: "56cyc"}
+    env_str = f" | VDDA={vdda_mv/1000:.2f}V MCU={temp_c10/10:.1f}C" if vdda_mv > 1000 else ""
     print(
-        f"FW: {magic} v{r[4]}.{r[5]:02d} | Flash={flash_kb} KB (saved={r[23]}) | Scan={scan_hz} Hz (settle={r[21]}us, smp={smp_map.get(r[22], r[22])})\n"
+        f"FW: {magic} v{r[4]}.{r[5]:02d} | Flash={flash_kb} KB (saved={r[23]}) | Scan={scan_hz} Hz (settle={r[21]}us, smp={smp_map.get(r[22], r[22])}){env_str}\n"
         f"  sandbox={r[6]}  rt={r[7]}  actuation={act*0.01:.2f}mm  "
         f"rt_press={r[10]*0.01:.2f}mm  rt_rel={r[11]*0.01:.2f}mm  "
         f"rt_cont={r[12]}  socd_ad={r[13]}  ema={r[14]}  top_dz={r[15]*0.01:.2f}mm  curve={curve}  chatter={r[25]*0.5:.1f}ms"

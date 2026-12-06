@@ -10,6 +10,7 @@ MEMORY
 {
     FLASH (rx)  : ORIGIN = 0x08020000, LENGTH = 128K
     RAM   (rwx) : ORIGIN = 0x20000000, LENGTH = 128K - 16
+    CCM   (rw)  : ORIGIN = 0x10000000, LENGTH = 64K
 }
 
 _estack = ORIGIN(RAM) + LENGTH(RAM);
@@ -55,4 +56,15 @@ SECTIONS
         . = ALIGN(4);
         _ebss = .;
     } > RAM
+
+    /* Zero-wait-state Core-Coupled Memory (CPU D-Bus only, zero DMA contention) */
+    .ccm_bss (NOLOAD) :
+    {
+        . = ALIGN(4);
+        _sccm = .;
+        *(.ccm_bss)
+        *(.ccm_bss*)
+        . = ALIGN(4);
+        _eccm = .;
+    } > CCM
 }
