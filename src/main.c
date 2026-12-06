@@ -5,7 +5,7 @@
 #include "flash_store.h"
 
 #define CFW_VER_MAJ 3
-#define CFW_VER_MIN 6
+#define CFW_VER_MIN 7
 
 static uint8_t g_flash_loaded = 0;
 
@@ -265,7 +265,12 @@ int main(void) {
             g_scan_hz = scans;
             scans = 0;
             t_sec = DWT_CYCCNT;
-            scanner_sample_env();
+            /* Only sample VREFINT/Temp when zero keys are pressed (0 us gameplay jitter!) */
+            if (!g_cal_mode) {
+                uint8_t any = 0;
+                for (int i = 0; i < 16; i++) any |= cur_rep[i];
+                if (any == 0U) scanner_sample_env(0U);
+            }
         }
 
         if (usb_hs_configured()) {

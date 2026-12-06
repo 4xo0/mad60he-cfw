@@ -8,7 +8,7 @@ So I wrote a new firmware from scratch in C (~13 KB vs 77 KB stock). It doesn't 
 
 ## What you actually get
 - **True 8000 Hz USB** with full NKRO
-- **Up to ~14.4 kHz full-board scan rate** (runs all 3 internal ADCs in parallel instead of 1, with ~11–13.8 kHz even on the cleanest sampling modes)
+- **8.3 to ~12.9 kHz full-board scan rate with hardware oversampling** (runs all 3 internal ADCs in parallel, 2x oversampled on every key and 4x on the ASDF home row, keeping noise under 1 count RMS even at max speed)
 - **Sub-millisecond response** with zero forced press/release debounce lag
 - **0.01 mm Rapid Trigger**, Continuous RT, per-key actuation/RT overrides, and keymap-aware A/D SOCD
 - **Real Hall-effect travel curve** (or linear if you prefer) + auto-detection for both normal and inverted-magnet switches

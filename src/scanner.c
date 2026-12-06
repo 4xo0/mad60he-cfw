@@ -62,13 +62,23 @@ static const col_pin_t g_cols[MATRIX_COLS] = {
     { GPIOB,  5 }, { GPIOB,  6 },
 };
 
-/* Triple Regular Simultaneous ADC DMA buffer:
-   2 conversion slots x 3 ADCs = 6 halfwords per column from ADC_COMMON->CDR:
-     Slot 0: [0]=ADC1(PA7=R4), [1]=ADC2(PA2=R1), [2]=ADC3(PA0=R2)
-     Slot 1: [3]=ADC1(PA3=R0), [4]=ADC2(PA1=R3), [5]=ADC3(PA0=dummy) */
-#define ADC_DMA_LEN 6U
+/* Triple Regular Simultaneous ADC DMA buffer (4 slots x 3 ADCs = 12 halfwords/col):
+     Slot 0: [0]=R4_a(PA7), [1]=R1_a(PA2), [2]=R2_a(PA0)
+     Slot 1: [3]=R0_a(PA3), [4]=R3_a(PA1), [5]=R2_b(PA0)
+     Slot 2: [6]=R4_b(PA7), [7]=R1_b(PA2), [8]=R2_c(PA0)
+     Slot 3: [9]=R0_b(PA3), [10]=R3_b(PA1), [11]=R2_d(PA0)
+   Gives 2x hardware oversampling on R0, R1, R3 (Z/X), R4 and 4x on R2 (ASDF),
+   fed directly into Q4 fixed-point to keep the extra sub-LSB resolution bits! */
+#define ADC_DMA_LEN 12U
 static uint16_t g_dma_buf[2][ADC_DMA_LEN];
-static const uint8_t g_row_dma_idx[MATRIX_ROWS] = { 3U, 1U, 2U, 4U, 0U };
+
+static inline void unpack_rows_q4(const uint16_t *src, uint16_t out_q4[MATRIX_ROWS]) {
+    out_q4[0] = (uint16_t)((src[3] + src[9]) << 3);
+    out_q4[1] = (uint16_t)((src[1] + src[7]) << 3);
+    out_q4[2] = (uint16_t)((src[2] + src[5] + src[8] + src[11]) << 2);
+    out_q4[3] = (uint16_t)((src[4] + src[10]) << 3);
+    out_q4[4] = (uint16_t)((src[0] + src[6]) << 3);
+}
 
 /* Keymap-aware A (0x04) / D (0x07) SOCD tracking */
 static uint8_t g_socd_last = 0;
@@ -84,7 +94,7 @@ static inline void key_update_inv_span(key_state_t *k) {
     uint32_t eff = (k->cal_span > (REST_FLOOR_ADC + 180U))
                  ? (uint32_t)(k->cal_span - REST_FLOOR_ADC)
                  : 180UL;
-    k->inv_span_q16 = (1023UL << 16) / eff;
+    k->inv_span_q14 = (1023UL << 14) / eff;
 }
 
 void scanner_recompute_inv_spans(void) {
@@ -149,20 +159,20 @@ void scanner_init(void) {
     ADC3->CR1 = (1UL << 8); /* SCAN */
     scanner_apply_adc_timing();
 
-    /* 2 conversions per ADC (L=1):
-       Slot 0: ADC1=CH7(PA7,R4), ADC2=CH2(PA2,R1), ADC3=CH0(PA0,R2)
-       Slot 1: ADC1=CH3(PA3,R0), ADC2=CH1(PA1,R3), ADC3=CH0(PA0,dummy) */
-    ADC1->SQR1 = (1UL << 20);
+    /* 4 conversions per ADC (L=3) -> 2x oversample R0/R1/R3/R4, 4x oversample R2 (ASDF):
+       Slot 0 & 2: ADC1=CH7(PA7,R4), ADC2=CH2(PA2,R1), ADC3=CH0(PA0,R2)
+       Slot 1 & 3: ADC1=CH3(PA3,R0), ADC2=CH1(PA1,R3), ADC3=CH0(PA0,R2) */
+    ADC1->SQR1 = (3UL << 20);
     ADC1->SQR2 = 0;
-    ADC1->SQR3 = (7UL << 0) | (3UL << 5);
+    ADC1->SQR3 = (7UL << 0) | (3UL << 5) | (7UL << 10) | (3UL << 15);
 
-    ADC2->SQR1 = (1UL << 20);
+    ADC2->SQR1 = (3UL << 20);
     ADC2->SQR2 = 0;
-    ADC2->SQR3 = (2UL << 0) | (1UL << 5);
+    ADC2->SQR3 = (2UL << 0) | (1UL << 5) | (2UL << 10) | (1UL << 15);
 
-    ADC3->SQR1 = (1UL << 20);
+    ADC3->SQR1 = (3UL << 20);
     ADC3->SQR2 = 0;
-    ADC3->SQR3 = (0UL << 0) | (0UL << 5);
+    ADC3->SQR3 = (0UL << 0) | (0UL << 5) | (0UL << 10) | (0UL << 15);
 
     /* DMA2 Stream 0 Ch0: 16-bit reads from ADC_COMMON->CDR */
     DMA2->S[0].CR = 0;
@@ -182,14 +192,26 @@ void scanner_init(void) {
         g_hall_lut_ccm[i] = g_hall_lut[i];
     }
 
-    scanner_sample_env();
+    scanner_sample_env(1U);
     scanner_reset_keymap();
     scanner_calibrate_top();
 }
 
-/* Sample internal VREFINT (CH17) & die temperature (CH16) on ADC1 (~46 us total).
-   Called at boot and once per second (0.005% CPU, zero impact on scan rate). */
-void scanner_sample_env(void) {
+static uint16_t adc1_read_internal(uint32_t ch) {
+    ADC1->SQR3 = ch;
+    ADC1->SR   = 0;
+    ADC1->CR2 |= (1UL << 30);
+    for (uint32_t t = 0; t < 50000UL; t++) {
+        if (ADC1->SR & 2UL) break;
+    }
+    return (uint16_t)ADC1->DR;
+}
+
+/* Sample internal VREFINT (CH17) & die temperature (CH16) on ADC1.
+   full=1 (boot): samples both. full=0 (idle 1 Hz): alternates 1 single read (~23 us, 0 us during gameplay). */
+static uint8_t g_env_phase = 0;
+
+void scanner_sample_env(uint8_t full) {
     uint32_t saved_ccr   = ADC_COMMON->CCR;
     uint32_t saved_cr1   = ADC1->CR1;
     uint32_t saved_sqr1  = ADC1->SQR1;
@@ -202,23 +224,15 @@ void scanner_sample_env(void) {
     ADC1->SMPR1 = (7UL << 18) | (7UL << 21); /* CH16 & CH17 = 480 cyc (~23 us) */
 
     uint16_t vref_raw = 0, temp_raw = 0;
-    for (int i = 0; i < 2; i++) {
-        ADC1->SQR3 = 17UL;
-        ADC1->SR   = 0;
-        ADC1->CR2 |= (1UL << 30);
-        for (uint32_t t = 0; t < 50000UL; t++) {
-            if (ADC1->SR & 2UL) break;
-        }
-        vref_raw = (uint16_t)ADC1->DR;
-    }
-    for (int i = 0; i < 2; i++) {
-        ADC1->SQR3 = 16UL;
-        ADC1->SR   = 0;
-        ADC1->CR2 |= (1UL << 30);
-        for (uint32_t t = 0; t < 50000UL; t++) {
-            if (ADC1->SR & 2UL) break;
-        }
-        temp_raw = (uint16_t)ADC1->DR;
+    if (full) {
+        (void)adc1_read_internal(17UL);
+        vref_raw = adc1_read_internal(17UL);
+        (void)adc1_read_internal(16UL);
+        temp_raw = adc1_read_internal(16UL);
+    } else if ((g_env_phase++ & 1U) == 0U) {
+        vref_raw = adc1_read_internal(17UL);
+    } else {
+        temp_raw = adc1_read_internal(16UL);
     }
 
     ADC1->SMPR1     = saved_smpr1;
@@ -241,18 +255,18 @@ void scanner_sample_env(void) {
         }
         int32_t vdiff = (int32_t)g_vdda_mv - (int32_t)g_vdda_boot_mv;
         g_vdda_unstable = (vdiff > 40 || vdiff < -40) ? 1U : 0U;
+    }
 
-        if (temp_raw > 100U && temp_raw < 3500U) {
-            uint16_t ts1 = *(const uint16_t *)0x1FFF7A2CUL;
-            uint16_t ts2 = *(const uint16_t *)0x1FFF7A2EUL;
-            if (ts1 > 500U && ts1 < 2000U && ts2 > ts1 && ts2 < 3000U) {
-                int32_t scaled = (int32_t)((uint32_t)temp_raw * vdda / 3300UL);
-                g_temp_c10 = (int16_t)(300 + ((scaled - (int32_t)ts1) * 800) / (int32_t)(ts2 - ts1));
-            } else {
-                int32_t vsense_mv = (int32_t)((uint32_t)temp_raw * vdda / 4095UL);
-                /* STM32F405 nominal: V25 = 760 mV, Avg_Slope = 2.5 mV/C -> 0.4 C/mV = 4 * 0.1 C/mV */
-                g_temp_c10 = (int16_t)(250 + (vsense_mv - 760) * 4);
-            }
+    if (temp_raw > 100U && temp_raw < 3500U && g_vdda_mv > 1000U) {
+        uint32_t vdda = g_vdda_mv;
+        uint16_t ts1 = *(const uint16_t *)0x1FFF7A2CUL;
+        uint16_t ts2 = *(const uint16_t *)0x1FFF7A2EUL;
+        if (ts1 > 500U && ts1 < 2000U && ts2 > ts1 && ts2 < 3000U) {
+            int32_t scaled = (int32_t)((uint32_t)temp_raw * vdda / 3300UL);
+            g_temp_c10 = (int16_t)(300 + ((scaled - (int32_t)ts1) * 800) / (int32_t)(ts2 - ts1));
+        } else {
+            int32_t vsense_mv = (int32_t)((uint32_t)temp_raw * vdda / 4095UL);
+            g_temp_c10 = (int16_t)(250 + (vsense_mv - 760) * 4);
         }
     }
 }
@@ -279,28 +293,29 @@ void scanner_calibrate_top(void) {
             if (g_cfg.settle_us > 0) delay_us(g_cfg.settle_us);
             launch_dma(0);
             finish_col_dma(c);
+            uint16_t rows_q4[MATRIX_ROWS];
+            unpack_rows_q4(g_dma_buf[0], rows_q4);
             for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
-                uint16_t s = (r == 2U)
-                           ? (uint16_t)((g_dma_buf[0][2] + g_dma_buf[0][5] + 1U) >> 1)
-                           : g_dma_buf[0][g_row_dma_idx[r]];
-                acc[r][c] += s;
+                acc[r][c] += rows_q4[r];
             }
         }
     }
 
     for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
         for (uint8_t c = 0; c < MATRIX_COLS; c++) {
-            uint16_t base = (uint16_t)((acc[r][c] + (N / 2U)) / N);
+            uint16_t base_q4 = (uint16_t)((acc[r][c] + (N / 2U)) / N);
+            uint16_t base    = (uint16_t)((base_q4 + 8U) >> 4);
             key_state_t *k = &g_keys[r][c];
             if (k->cal_span < 200U || k->cal_span > 2200U) {
                 k->cal_span = DEF_CAL_SPAN;
             }
             k->raw_adc    = base;
-            k->prev_adc   = base;
-            k->m0         = base;
-            k->m1         = base;
-            k->filt_q4    = (uint16_t)(base << 4);
+            k->prev_q4    = base_q4;
+            k->m0         = base_q4;
+            k->m1         = base_q4;
+            k->filt_q4    = base_q4;
             k->cal_top    = base;
+            k->cal_top_q4 = base_q4;
             k->drift_acc  = 0;
             k->guard_cnt  = 0;
             k->travel     = 0;
@@ -321,51 +336,53 @@ static inline void set_key_state(key_state_t *k, uint8_t new_state, uint16_t gua
     g_matrix_dirty = 1;
 }
 
-static __attribute__((noinline)) void update_key(key_state_t *k, uint16_t raw, uint16_t guard_scans, uint8_t do_drift) {
+static __attribute__((noinline)) void update_key(key_state_t *k, uint16_t raw_q4, uint16_t guard_scans, uint8_t do_drift) {
     if (k->guard_cnt > 0U) k->guard_cnt--;
 
-    /* 1. 3-sample median filter */
-    uint16_t med = median3(raw, k->m0, k->m1);
+    /* 1. 3-sample median filter in Q4 (preserves hardware-oversampled sub-LSB bits) */
+    uint16_t med_q4 = median3(raw_q4, k->m0, k->m1);
     k->m1 = k->m0;
-    k->m0 = raw;
+    k->m0 = raw_q4;
 
-    /* 2. Lightweight Q4 EMA */
-    uint16_t adc;
+    /* 2. Lightweight Q4 EMA (stays in Q4 all the way into travel LUT!) */
+    uint16_t fq4;
     uint8_t sh = g_cfg.ema_shift;
     if (sh == 0U) {
-        adc = med;
-        k->filt_q4 = (uint16_t)(med << 4);
+        fq4 = med_q4;
+        k->filt_q4 = med_q4;
     } else {
         if (sh > 3U) sh = 3U;
-        int32_t diff = ((int32_t)med << 4) - (int32_t)k->filt_q4;
-        k->filt_q4 = (uint16_t)((int32_t)k->filt_q4 + (diff >> sh));
-        adc = (uint16_t)((k->filt_q4 + 8U) >> 4);
+        int32_t diff = (int32_t)med_q4 - (int32_t)k->filt_q4;
+        fq4 = (uint16_t)((int32_t)k->filt_q4 + (diff >> sh));
+        k->filt_q4 = fq4;
     }
-    int32_t step = (int32_t)adc - (int32_t)k->prev_adc;
-    k->prev_adc = adc;
-    k->raw_adc  = adc;
+    int32_t step_q4 = (int32_t)fq4 - (int32_t)k->prev_q4;
+    k->prev_q4 = fq4;
+    k->raw_adc = (uint16_t)((fq4 + 8U) >> 4);
 
     /* 3. Fast path for resting unpressed key (95%+ of all key updates) */
     if (!g_cal_mode && !k->pressed && !k->rt_active) {
-        int32_t d = (int32_t)adc - (int32_t)k->cal_top;
-        uint32_t delta = (k->polarity == 0U)
-                       ? ((d < 0) ? (uint32_t)(-d) : 0UL)
-                       : ((d > 0) ? (uint32_t)d    : 0UL);
+        int32_t d_q4 = (int32_t)fq4 - (int32_t)k->cal_top_q4;
+        uint32_t delta_q4 = (k->polarity == 0U)
+                          ? ((d_q4 < 0) ? (uint32_t)(-d_q4) : 0UL)
+                          : ((d_q4 > 0) ? (uint32_t)d_q4    : 0UL);
         if (do_drift) {
-            if (step >= -2 && step <= 2 && d >= -40 && d <= 40) {
-                k->drift_acc += d;
+            if (step_q4 >= -32 && step_q4 <= 32 && d_q4 >= -640 && d_q4 <= 640) {
+                k->drift_acc += d_q4;
                 if (k->drift_acc >= 512) {
-                    k->cal_top++;
+                    k->cal_top_q4++;
+                    k->cal_top = (uint16_t)((k->cal_top_q4 + 8U) >> 4);
                     k->drift_acc = 0;
                 } else if (k->drift_acc <= -512) {
-                    k->cal_top--;
+                    k->cal_top_q4--;
+                    k->cal_top = (uint16_t)((k->cal_top_q4 + 8U) >> 4);
                     k->drift_acc = 0;
                 }
             } else {
                 k->drift_acc = 0;
             }
         }
-        if (delta <= REST_FLOOR_ADC) {
+        if (delta_q4 <= REST_FLOOR_Q4) {
             k->travel = 0;
             return;
         }
@@ -373,12 +390,12 @@ static __attribute__((noinline)) void update_key(key_state_t *k, uint16_t raw, u
 
     /* 4. Dual-polarity calibration */
     if (g_cal_mode) {
-        int32_t d = (int32_t)adc - (int32_t)k->cal_top;
-        uint32_t mag = (d < 0) ? (uint32_t)(-d) : (uint32_t)d;
-        if (mag > k->cal_span && mag < 2200UL && step >= -6 && step <= 6) {
+        int32_t d_q4 = (int32_t)fq4 - (int32_t)k->cal_top_q4;
+        uint32_t mag = ((d_q4 < 0) ? (uint32_t)(-d_q4) : (uint32_t)d_q4) >> 4;
+        if (mag > k->cal_span && mag < 2200UL && step_q4 >= -96 && step_q4 <= 96) {
             k->cal_span = (uint16_t)mag;
             if (mag >= CAL_OK_SPAN) {
-                k->polarity = (d > 0) ? 1U : 0U;
+                k->polarity = (d_q4 > 0) ? 1U : 0U;
                 k->cal_ok   = 1U;
             }
             key_update_inv_span(k);
@@ -387,29 +404,44 @@ static __attribute__((noinline)) void update_key(key_state_t *k, uint16_t raw, u
         k->drift_acc = 0;
     }
 
-    /* 4. Polarity-aware travel mapping (calibrated to reach true 4.00 mm at bottom-out) */
-    uint32_t delta;
+    /* 5. Full Q4 polarity-aware travel mapping + linear LUT interpolation */
+    uint32_t delta_q4;
     if (k->polarity == 0U) {
-        delta = (adc < k->cal_top) ? (uint32_t)(k->cal_top - adc) : 0UL;
+        delta_q4 = (fq4 < k->cal_top_q4) ? (uint32_t)(k->cal_top_q4 - fq4) : 0UL;
     } else {
-        delta = (adc > k->cal_top) ? (uint32_t)(adc - k->cal_top) : 0UL;
+        delta_q4 = (fq4 > k->cal_top_q4) ? (uint32_t)(fq4 - k->cal_top_q4) : 0UL;
     }
 
     /* Gently auto-expand span only if key is steadily held deeper than current span */
-    if (!g_cal_mode && delta > k->cal_span && delta < 2200UL && step >= -2 && step <= 2) {
-        k->cal_span = (uint16_t)delta;
+    uint32_t delta_int = delta_q4 >> 4;
+    if (!g_cal_mode && delta_int > k->cal_span && delta_int < 2200UL && step_q4 >= -32 && step_q4 <= 32) {
+        k->cal_span = (uint16_t)delta_int;
         key_update_inv_span(k);
     }
 
-    if (delta <= REST_FLOOR_ADC) {
-        delta = 0UL;
+    if (delta_q4 <= REST_FLOOR_Q4) {
+        delta_q4 = 0UL;
     } else {
-        delta -= REST_FLOOR_ADC;
+        delta_q4 -= REST_FLOOR_Q4;
     }
-    uint32_t norm = (delta * k->inv_span_q16) >> 16;
-    if (norm > 1023UL) norm = 1023UL;
+    uint32_t norm_q4 = (delta_q4 * k->inv_span_q14) >> 14;
+    if (norm_q4 > (1023UL << 4)) norm_q4 = (1023UL << 4);
 
-    uint16_t tr = (g_cfg.curve_mode == 0U) ? g_hall_lut_ccm[norm] : (uint16_t)((norm * 400UL) >> 10);
+    uint16_t tr;
+    if (g_cfg.curve_mode == 0U) {
+        uint32_t idx  = norm_q4 >> 4;
+        uint32_t frac = norm_q4 & 15U;
+        if (idx >= 1023U) {
+            tr = g_hall_lut_ccm[1023];
+        } else {
+            uint16_t y0 = g_hall_lut_ccm[idx];
+            uint16_t y1 = g_hall_lut_ccm[idx + 1U];
+            tr = (uint16_t)(y0 + (((uint32_t)(y1 - y0) * frac + 8U) >> 4));
+        }
+    } else {
+        tr = (uint16_t)((norm_q4 * 400UL + 8192UL) >> 14);
+        if (tr > 400U) tr = 400U;
+    }
     k->travel = tr;
 
     /* 5. Top deadzone */
@@ -500,16 +532,15 @@ void scanner_poll(void) {
             }
         }
 
-        uint16_t *src = g_dma_buf[c & 1U];
-        /* Row 2 (ASDF home row): free 2x hardware oversampling using ADC3 Slot 0 + Slot 1 */
-        src[2] = (uint16_t)((src[2] + src[5] + 1U) >> 1);
+        uint16_t rows_q4[MATRIX_ROWS];
+        unpack_rows_q4(g_dma_buf[c & 1U], rows_q4);
         for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
             if (has_next && !launched && (uint32_t)(DWT_CYCCNT - t_sel) >= settle_cyc) {
                 launch_dma(next_buf);
                 launched = 1;
             }
             if (keymap_l0[r][c] == 0x00U) continue;
-            update_key(&g_keys[r][c], src[g_row_dma_idx[r]], guard_scans, do_drift);
+            update_key(&g_keys[r][c], rows_q4[r], guard_scans, do_drift);
         }
 
         if (has_next && !launched) {

@@ -22,8 +22,9 @@ Hardware map for the MADLIONS MAD60 HE Standard (no RGB, USB `0x373B:0x1053`, bo
 
 ## Hall-Effect Matrix (5x14, 61 physical keys)
 - 14 active-low column outputs (idle high): `PA8, PA9, PA10, PA11, PA12, PA15, PC10, PC11, PC12, PD2, PB3, PB4, PB5, PB6`.
-- 5 analog row inputs scanned in 2 slots via **Triple Regular Simultaneous ADC** (`ADC1+ADC2+ADC3`, `ADC_COMMON->CCR` `MULTI=0x16`, DMA Mode 1 from `ADC_COMMON->CDR` via `DMA2_Stream0` at 21 MHz ADCCLK):
-  - Slot 0: `ADC1=PA7` (CH7, R4), `ADC2=PA2` (CH2, R1), `ADC3=PA0` (CH0, R2)
-  - Slot 1: `ADC1=PA3` (CH3, R0), `ADC2=PA1` (CH1, R3), `ADC3=PA0` (2nd sample of R2 averaged with Slot 0 for free 2x oversampling on the `ASDF` home row)
-- Internal `VREFINT` (`ADC1` CH17, factory cal at `0x1FFF7A2A`) and die temp sensor (`ADC1` CH16) sampled at 1 Hz for live VDDA/temp telemetry and rail-sag drift gating.
+- 5 analog row inputs scanned in 4 slots (`L=3`, 12 halfwords/col) via **Triple Regular Simultaneous ADC** (`ADC1+ADC2+ADC3`, `ADC_COMMON->CCR` `MULTI=0x16`, DMA Mode 1 from `ADC_COMMON->CDR` via `DMA2_Stream0` at 21 MHz ADCCLK):
+  - Slots 0 & 2: `ADC1=PA7` (CH7, R4), `ADC2=PA2` (CH2, R1), `ADC3=PA0` (CH0, R2)
+  - Slots 1 & 3: `ADC1=PA3` (CH3, R0), `ADC2=PA1` (CH1, R3), `ADC3=PA0` (CH0, R2)
+  - Gives 2x hardware oversampling on R0, R1, R3, R4 and 4x on R2 (`ASDF`), fed directly into Q4 fixed-point with linear Hall LUT interpolation.
+- Internal `VREFINT` (`ADC1` CH17, factory cal at `0x1FFF7A2A`) and die temp sensor (`ADC1` CH16) sampled alternately at 1 Hz only while idle (0 us gameplay jitter).
 - Empty matrix slots (9): R2C12, R3C1, R3C12, R4C3..C5, R4C7..C9.

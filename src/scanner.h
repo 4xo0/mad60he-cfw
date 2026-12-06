@@ -4,6 +4,7 @@
 #include "keymap.h"
 
 #define REST_FLOOR_ADC 10U
+#define REST_FLOOR_Q4  (REST_FLOOR_ADC << 4)
 #define DEF_CAL_SPAN   800U
 #define CAL_OK_SPAN    420U
 
@@ -24,14 +25,15 @@ typedef struct {
 } cfw_config_t;
 
 typedef struct {
-    uint16_t raw_adc;       /* Latest filtered 12-bit ADC sample (0..4095) */
-    uint16_t prev_adc;      /* Previous filtered ADC for stillness check */
-    uint16_t m0, m1;        /* Previous 2 raw samples for 3-sample median filter */
-    uint16_t filt_q4;       /* EMA state in Q4 fixed point */
-    uint16_t cal_top;       /* Resting (key up) ADC baseline */
+    uint16_t raw_adc;       /* Latest filtered 12-bit ADC sample (0..4095, rounded from Q4) */
+    uint16_t prev_q4;       /* Previous filtered Q4 ADC for stillness check */
+    uint16_t m0, m1;        /* Previous 2 oversampled Q4 samples for 3-sample median filter */
+    uint16_t filt_q4;       /* EMA state in Q4 fixed point (0..65520) */
+    uint16_t cal_top;       /* Resting (key up) integer ADC baseline (for flash/telemetry) */
+    uint16_t cal_top_q4;    /* Exact Q4 resting baseline (1/16th LSB resolution) */
     uint16_t cal_span;      /* Calibrated positive ADC travel span |cal_top - cal_bot| */
-    uint32_t inv_span_q16;  /* Precomputed (1023 << 16) / (cal_span - REST_FLOOR_ADC) */
-    int32_t  drift_acc;     /* Slow resting thermal drift accumulator */
+    uint32_t inv_span_q14;  /* Precomputed (1023 << 14) / (cal_span - REST_FLOOR_ADC) */
+    int32_t  drift_acc;     /* Slow resting thermal drift accumulator (Q4 units) */
     uint16_t guard_cnt;     /* Countdown scans for eager chatter guard (wrap-free) */
     uint16_t travel;        /* Computed travel in 0.01 mm (0..400) */
     uint16_t rt_ref;        /* Rapid Trigger extremum reference (0.01 mm) */
@@ -58,6 +60,6 @@ void scanner_reset_keymap(void);
 void scanner_apply_adc_timing(void);
 void scanner_recompute_inv_spans(void);
 void scanner_calibrate_top(void);
-void scanner_sample_env(void);
+void scanner_sample_env(uint8_t full);
 void scanner_poll(void);
 void scanner_build_nkro_report(uint8_t report[16]);
