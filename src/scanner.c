@@ -51,7 +51,13 @@ static const col_pin_t g_cols[MATRIX_COLS] = {
     { GPIOB,  5 }, { GPIOB,  6 },
 };
 
-static uint16_t g_dma_buf[2][MATRIX_ROWS];
+/* Triple Regular Simultaneous ADC DMA buffer:
+   2 conversion slots x 3 ADCs = 6 halfwords per column from ADC_COMMON->CDR:
+     Slot 0: [0]=ADC1(PA7=R4), [1]=ADC2(PA2=R1), [2]=ADC3(PA0=R2)
+     Slot 1: [3]=ADC1(PA3=R0), [4]=ADC2(PA1=R3), [5]=ADC3(PA0=dummy) */
+#define ADC_DMA_LEN 6U
+static uint16_t g_dma_buf[2][ADC_DMA_LEN];
+static const uint8_t g_row_dma_idx[MATRIX_ROWS] = { 3U, 1U, 2U, 4U, 0U };
 
 /* Keymap-aware A (0x04) / D (0x07) SOCD tracking */
 static uint8_t g_socd_last = 0;
@@ -78,8 +84,13 @@ void scanner_recompute_inv_spans(void) {
 
 void scanner_apply_adc_timing(void) {
     uint32_t smp = g_cfg.adc_smp <= 3U ? g_cfg.adc_smp : 1U;
+    uint32_t smpr2 = (smp << 0) | (smp << 3) | (smp << 6) | (smp << 9) | (smp << 21);
     ADC1->SMPR1 = 0;
-    ADC1->SMPR2 = (smp << 0) | (smp << 3) | (smp << 6) | (smp << 9) | (smp << 21);
+    ADC2->SMPR1 = 0;
+    ADC3->SMPR1 = 0;
+    ADC1->SMPR2 = smpr2;
+    ADC2->SMPR2 = smpr2;
+    ADC3->SMPR2 = smpr2;
 }
 
 static inline void select_col(uint8_t c) {
@@ -95,11 +106,13 @@ static inline void launch_dma(uint8_t buf_idx) {
     while (DMA2->S[0].CR & 1UL) {}
     DMA2->LIFCR = 0x3DUL;
     DMA2->S[0].M0AR = (uint32_t)g_dma_buf[buf_idx];
-    DMA2->S[0].NDTR = MATRIX_ROWS;
+    DMA2->S[0].NDTR = ADC_DMA_LEN;
     DMA2->S[0].CR |= 1UL;
 
     ADC1->SR = 0;
-    ADC1->CR2 |= (1UL << 30); /* SWSTART */
+    ADC2->SR = 0;
+    ADC3->SR = 0;
+    ADC1->CR2 |= (1UL << 30); /* SWSTART triggers ADC1+ADC2+ADC3 simultaneously */
 }
 
 static inline void finish_col_dma(uint8_t c) {
@@ -111,26 +124,45 @@ static inline void finish_col_dma(uint8_t c) {
 }
 
 void scanner_init(void) {
-    RCC->APB2ENR |= (1UL << 8);
+    /* Enable ADC1, ADC2, ADC3 and DMA2 clocks */
+    RCC->APB2ENR |= (1UL << 8) | (1UL << 9) | (1UL << 10);
     RCC->AHB1ENR |= (1UL << 22);
     (void)RCC->AHB1ENR;
 
-    ADC_COMMON->CCR = (1UL << 16); /* 84 / 4 = 21 MHz */
-    ADC1->CR1 = (1UL << 8);        /* SCAN */
+    /* ADCPRE=DIV4 (21 MHz), DMA Mode 1 (16-bit CDR), DDS=1, MULTI=0x16 (Triple Regular Simultaneous) */
+    ADC_COMMON->CCR = (1UL << 16) | (1UL << 14) | (1UL << 13) | 0x16UL;
+
+    ADC1->CR1 = (1UL << 8); /* SCAN */
+    ADC2->CR1 = (1UL << 8); /* SCAN */
+    ADC3->CR1 = (1UL << 8); /* SCAN */
     scanner_apply_adc_timing();
 
-    ADC1->SQR1 = ((MATRIX_ROWS - 1UL) << 20);
+    /* 2 conversions per ADC (L=1):
+       Slot 0: ADC1=CH7(PA7,R4), ADC2=CH2(PA2,R1), ADC3=CH0(PA0,R2)
+       Slot 1: ADC1=CH3(PA3,R0), ADC2=CH1(PA1,R3), ADC3=CH0(PA0,dummy) */
+    ADC1->SQR1 = (1UL << 20);
     ADC1->SQR2 = 0;
-    ADC1->SQR3 = (3UL << 0) | (2UL << 5) | (0UL << 10) | (1UL << 15) | (7UL << 20);
+    ADC1->SQR3 = (7UL << 0) | (3UL << 5);
 
+    ADC2->SQR1 = (1UL << 20);
+    ADC2->SQR2 = 0;
+    ADC2->SQR3 = (2UL << 0) | (1UL << 5);
+
+    ADC3->SQR1 = (1UL << 20);
+    ADC3->SQR2 = 0;
+    ADC3->SQR3 = (0UL << 0) | (0UL << 5);
+
+    /* DMA2 Stream 0 Ch0: 16-bit reads from ADC_COMMON->CDR */
     DMA2->S[0].CR = 0;
     while (DMA2->S[0].CR & 1UL) {}
-    DMA2->S[0].PAR  = (uint32_t)&ADC1->DR;
+    DMA2->S[0].PAR  = (uint32_t)&ADC_COMMON->CDR;
     DMA2->S[0].M0AR = (uint32_t)g_dma_buf[0];
     DMA2->S[0].FCR  = 0;
     DMA2->S[0].CR   = (1UL << 13) | (1UL << 11) | (1UL << 10);
 
-    ADC1->CR2 = (1UL << 0) | (1UL << 8) | (1UL << 9);
+    ADC1->CR2 = (1UL << 0); /* ADON */
+    ADC2->CR2 = (1UL << 0); /* ADON */
+    ADC3->CR2 = (1UL << 0); /* ADON */
     delay_ms(20);
 
     scanner_reset_keymap();
@@ -160,7 +192,7 @@ void scanner_calibrate_top(void) {
             launch_dma(0);
             finish_col_dma(c);
             for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
-                acc[r][c] += g_dma_buf[0][r];
+                acc[r][c] += g_dma_buf[0][g_row_dma_idx[r]];
             }
         }
     }
@@ -198,7 +230,7 @@ static inline void set_key_state(key_state_t *k, uint8_t new_state, uint16_t gua
     g_matrix_dirty = 1;
 }
 
-static __attribute__((noinline)) void update_key(key_state_t *k, uint16_t raw, uint16_t guard_scans) {
+static __attribute__((noinline)) void update_key(key_state_t *k, uint16_t raw, uint16_t guard_scans, uint8_t do_drift) {
     if (k->guard_cnt > 0U) k->guard_cnt--;
 
     /* 1. 3-sample median filter */
@@ -208,11 +240,12 @@ static __attribute__((noinline)) void update_key(key_state_t *k, uint16_t raw, u
 
     /* 2. Lightweight Q4 EMA */
     uint16_t adc;
-    if (g_cfg.ema_shift == 0U) {
+    uint8_t sh = g_cfg.ema_shift;
+    if (sh == 0U) {
         adc = med;
         k->filt_q4 = (uint16_t)(med << 4);
     } else {
-        uint8_t sh = g_cfg.ema_shift > 3U ? 3U : g_cfg.ema_shift;
+        if (sh > 3U) sh = 3U;
         int32_t diff = ((int32_t)med << 4) - (int32_t)k->filt_q4;
         k->filt_q4 = (uint16_t)((int32_t)k->filt_q4 + (diff >> sh));
         adc = (uint16_t)((k->filt_q4 + 8U) >> 4);
@@ -221,7 +254,33 @@ static __attribute__((noinline)) void update_key(key_state_t *k, uint16_t raw, u
     k->prev_adc = adc;
     k->raw_adc  = adc;
 
-    /* 3. Dual-polarity calibration & stillness-gated drift tracking */
+    /* 3. Fast path for resting unpressed key (95%+ of all key updates) */
+    if (!g_cal_mode && !k->pressed && !k->rt_active) {
+        int32_t d = (int32_t)adc - (int32_t)k->cal_top;
+        uint32_t delta = (k->polarity == 0U)
+                       ? ((d < 0) ? (uint32_t)(-d) : 0UL)
+                       : ((d > 0) ? (uint32_t)d    : 0UL);
+        if (do_drift) {
+            if (step >= -2 && step <= 2 && d >= -40 && d <= 40) {
+                k->drift_acc += d;
+                if (k->drift_acc >= 512) {
+                    k->cal_top++;
+                    k->drift_acc = 0;
+                } else if (k->drift_acc <= -512) {
+                    k->cal_top--;
+                    k->drift_acc = 0;
+                }
+            } else {
+                k->drift_acc = 0;
+            }
+        }
+        if (delta <= REST_FLOOR_ADC) {
+            k->travel = 0;
+            return;
+        }
+    }
+
+    /* 4. Dual-polarity calibration */
     if (g_cal_mode) {
         int32_t d = (int32_t)adc - (int32_t)k->cal_top;
         uint32_t mag = (d < 0) ? (uint32_t)(-d) : (uint32_t)d;
@@ -233,24 +292,8 @@ static __attribute__((noinline)) void update_key(key_state_t *k, uint16_t raw, u
             }
             key_update_inv_span(k);
         }
-    } else {
-        if (!k->pressed && !k->rt_active && step >= -2 && step <= 2) {
-            int32_t d = (int32_t)adc - (int32_t)k->cal_top;
-            if (d >= -40 && d <= 40) {
-                k->drift_acc += d;
-                if (k->drift_acc >= 4096) {
-                    k->cal_top++;
-                    k->drift_acc = 0;
-                } else if (k->drift_acc <= -4096) {
-                    k->cal_top--;
-                    k->drift_acc = 0;
-                }
-            } else {
-                k->drift_acc = 0;
-            }
-        } else {
-            k->drift_acc = 0;
-        }
+    } else if (k->pressed || k->rt_active) {
+        k->drift_acc = 0;
     }
 
     /* 4. Polarity-aware travel mapping (calibrated to reach true 4.00 mm at bottom-out) */
@@ -336,12 +379,15 @@ static __attribute__((noinline)) void update_key(key_state_t *k, uint16_t raw, u
     }
 }
 
-/* Zero-stall pipelined scan: overlaps BOTH mux settle AND ADC DMA of col (c+1)
-   with CPU processing of col c, firing DMA as soon as settle_us elapses */
+/* Zero-stall pipelined scan: overlaps BOTH mux settle AND Triple Simultaneous ADC DMA
+   of col (c+1) with CPU processing of col c, firing DMA as soon as settle_us elapses */
+static uint8_t g_drift_div = 0;
+
 void scanner_poll(void) {
-    uint32_t hz = (g_scan_hz > 1000UL) ? g_scan_hz : 8000UL;
+    uint32_t hz = (g_scan_hz > 1000UL) ? g_scan_hz : 10000UL;
     uint16_t guard_scans = (uint16_t)((g_cfg.chatter_ms * hz) / 2000UL); /* 0.5 ms units */
     uint32_t settle_cyc  = (uint32_t)g_cfg.settle_us * CYCLES_US;
+    uint8_t  do_drift    = ((++g_drift_div & 7U) == 0U) ? 1U : 0U;
 
     select_col(0);
     if (settle_cyc > 0U) delay_cycles(settle_cyc);
@@ -370,7 +416,7 @@ void scanner_poll(void) {
                 launched = 1;
             }
             if (keymap_l0[r][c] == 0x00U) continue;
-            update_key(&g_keys[r][c], src[r], guard_scans);
+            update_key(&g_keys[r][c], src[g_row_dma_idx[r]], guard_scans, do_drift);
         }
 
         if (has_next && !launched) {

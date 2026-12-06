@@ -5,7 +5,7 @@
 #include "flash_store.h"
 
 #define CFW_VER_MAJ 3
-#define CFW_VER_MIN 4
+#define CFW_VER_MIN 5
 
 static uint8_t g_flash_loaded = 0;
 

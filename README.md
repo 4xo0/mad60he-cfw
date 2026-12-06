@@ -6,7 +6,7 @@ So I just wrote a replacement firmware from scratch in C (~12.6 KB vs 77 KB stoc
 
 ## What it does
 - 8000 Hz USB High-Speed, full NKRO
-- Pipelined ADC+DMA scanner (~7.3 kHz default, up to ~11.9 kHz with overlapped mux settling)
+- Triple Regular Simultaneous ADC (`ADC1+ADC2+ADC3` via `CDR` + DMA2, 2 slots/col) + overlapped mux settling (~11.2 kHz default clean, up to ~14.5 kHz max)
 - `median3` + light Q4 EMA (~0.25 ms lag, <1 count RMS noise)
 - Physical Hall-effect curve LUT (or linear if you prefer)
 - 0.01 mm Rapid Trigger, Continuous RT, A/D SOCD, per-key overrides

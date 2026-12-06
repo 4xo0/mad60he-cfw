@@ -127,6 +127,8 @@ typedef struct {
 } ADC_Common_TypeDef;
 
 #define ADC1        ((ADC_TypeDef *)0x40012000UL)
+#define ADC2        ((ADC_TypeDef *)0x40012100UL)
+#define ADC3        ((ADC_TypeDef *)0x40012200UL)
 #define ADC_COMMON  ((ADC_Common_TypeDef *)0x40012300UL)
 
 /* ---- DMA2 (0x40026400) ---- */
