@@ -48,3 +48,5 @@ All the nerdy hardware notes (pinout, clocks, triple-ADC setup, CCM RAM, USB HS 
 Turns out this $30 AliExpress Hall-effect board actually had solid silicon under the hood the whole time, the stock firmware was just kneecapping it. With a clean custom firmware, it goes toe-to-toe with $200 boards like a Wooting on raw scan speed, rapid trigger responsiveness, and latency.
 
 Still sounds and feels like a $30 plastic keyboard though. Haven't figured out how to patch the case in C yet.
+
+*Note: AI was used to help speed up some of the boilerplate and boring parts (web UI, tooling, docs). All the hardware testing, reverse-engineering direction, and verification on real silicon was done by hand on my own board.*
