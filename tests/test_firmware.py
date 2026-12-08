@@ -623,6 +623,44 @@ class Mad60FirmwareTests(unittest.TestCase):
         peak_stack_bytes = len(sram) - first_used
         self.assertLess(peak_stack_bytes, 16 * 1024, f"Stack used {peak_stack_bytes} B")
 
+    def test_21_bootmagic_esc_hold(self):
+        # 1. Uncalibrated board: slight rest variance on ESC (-100 LSB) boots normally
+        e_norm = STM32F405Emu(FW_LIVE, rest_adc=2550)
+        e_norm.set_key_adc(0, 2450)
+        e_norm.boot()
+        self.assertFalse(e_norm.boot_jumped)
+
+        # 2. Uncalibrated board: ESC held down (-800 LSB vs Row 0 neighbors) jumps straight to bootloader
+        e_raw = STM32F405Emu(FW_LIVE, rest_adc=2550)
+        e_raw.set_key_adc(0, 1750)
+        e_raw.boot()
+        self.assertTrue(e_raw.boot_jumped)
+        self.assertEqual(e_raw._r32(0x2001FFFC), 0x96969696)
+        self.assertEqual(e_raw._r32(SCB_VTOR_ADDR), 0x08000000)
+
+        # 3. Calibrated board (Sector 7): calibrate ESC (normal polarity) + save, then cold-boot holding ESC
+        e_cal = booted_emu(rest_adc=2500)
+        e_cal.vendor_cmd([0x07, 1, 1])
+        e_cal.set_key_adc(0, 2500 - 900)
+        e_cal.step_scans(8)
+        e_cal.set_key_adc(0, 2500)
+        e_cal.step_scans(4)
+        e_cal.vendor_cmd([0x07, 0, 0])
+        self.assertEqual(e_cal.vendor_cmd([0x05])[1], 1)
+        s7 = e_cal.get_sector7()
+
+        # Reboot untouched -> must NOT jump
+        e_ok = STM32F405Emu(FW_LIVE, sector7_data=s7, rest_adc=2500)
+        e_ok.boot()
+        self.assertFalse(e_ok.boot_jumped)
+
+        # Reboot holding ESC past 65% of calibrated span -> jumps straight to bootloader
+        e_hold = STM32F405Emu(FW_LIVE, sector7_data=s7, rest_adc=2500)
+        e_hold.set_key_adc(0, 2500 - 700)
+        e_hold.boot()
+        self.assertTrue(e_hold.boot_jumped)
+        self.assertEqual(e_hold._r32(0x2001FFFC), 0x96969696)
+
 
 def write_badge_and_report(results, elapsed_s):
     total = len(results)

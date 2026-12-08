@@ -92,6 +92,9 @@ static void load_key_arrays(
         uint8_t r = (uint8_t)(i / MATRIX_COLS);
         uint8_t c = (uint8_t)(i % MATRIX_COLS);
         key_state_t *k = &g_keys[r][c];
+        if (top && top[i] > 500U && top[i] < 3800U) {
+            k->cal_top_q4 = (uint16_t)(top[i] << 4);
+        }
         if (span) {
             if (span[i] >= 200U && span[i] <= 2200U) k->cal_span = span[i];
         } else if (top && bot) {
@@ -133,7 +136,7 @@ __attribute__((cold)) bool flash_store_load(void) {
     if (best) {
         g_last_seq = best->seq;
         apply_cfg(&best->cfg);
-        load_key_arrays(best->cal_span, 0, 0, best->key_act, best->key_rt_p, best->key_rt_r,
+        load_key_arrays(best->cal_span, best->cal_top, 0, best->key_act, best->key_rt_p, best->key_rt_r,
                         best->keymap, best->cal_ok, best->polarity);
         return true;
     }
@@ -141,7 +144,7 @@ __attribute__((cold)) bool flash_store_load(void) {
     if (best5) {
         g_last_seq = best5->seq;
         apply_cfg_v5(&best5->cfg);
-        load_key_arrays(best5->cal_span, 0, 0, best5->key_act, best5->key_rt_p, best5->key_rt_r,
+        load_key_arrays(best5->cal_span, best5->cal_top, 0, best5->key_act, best5->key_rt_p, best5->key_rt_r,
                         best5->keymap, best5->cal_ok, best5->polarity);
         return true;
     }

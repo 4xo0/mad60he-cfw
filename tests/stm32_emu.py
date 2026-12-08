@@ -395,6 +395,8 @@ class STM32F405Emu:
             self.uc.emu_start(pc | 1, 0, count=250_000)
             if self.faulted:
                 raise AssertionError(f"CPU fault during boot: pc=0x{self.faulted[0]:08x} lr=0x{self.faulted[1]:08x}")
+            if self.boot_jumped:
+                return
             max_insns -= 250_000
             if max_insns <= 0:
                 raise TimeoutError(f"Boot did not finish (cols={self.scan_cols_done}, pc=0x{pc:08x})")

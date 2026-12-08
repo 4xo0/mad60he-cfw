@@ -265,14 +265,22 @@ static void on_usb_connect(uint8_t prev_rep[16], uint8_t cur_rep[16]) {
 
 int main(void) {
     board_init();
-    usb_hs_init();
     scanner_init();
 
+    uint16_t saved_esc_top = 0;
     if (flash_store_load()) {
         g_flash_loaded = 1;
+        saved_esc_top  = (uint16_t)(g_keys[0][0].cal_top_q4 >> 4);
         scanner_apply_adc_timing();
     }
     scanner_calibrate_top();
+    if (scanner_esc_held_on_boot(saved_esc_top)) {
+        scanner_pause();
+        bootloader_jump();
+    }
+    scanner_pause();
+    usb_hs_init();
+    scanner_resume();
     scanner_update_timing_cache();
 
     uint8_t  prev_rep[16] = {0};

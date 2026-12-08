@@ -686,6 +686,28 @@ __attribute__((cold)) void scanner_calibrate_top(void) {
     g_matrix_dirty    = 1;
 }
 
+__attribute__((cold)) bool scanner_esc_held_on_boot(uint16_t saved_esc_top) {
+    const key_state_t *esc = &g_keys[0][0];
+    int32_t live_esc = (int32_t)(esc->cal_top_q4 >> 4);
+
+    if (esc->cal_ok && saved_esc_top > 500U && saved_esc_top < 3800U) {
+        int32_t d = esc->polarity ? (live_esc - (int32_t)saved_esc_top)
+                                  : ((int32_t)saved_esc_top - live_esc);
+        int32_t th = ((int32_t)esc->cal_span * 65) / 100;
+        if (th < 300) th = 300;
+        return d >= th;
+    }
+
+    /* Uncalibrated fallback: compare ESC against Row 0 neighbors (cols 1..13) */
+    int32_t sum = 0;
+    for (uint8_t c = 1U; c < MATRIX_COLS; c++) {
+        sum += (int32_t)(g_keys[0][c].cal_top_q4 >> 4);
+    }
+    int32_t diff = live_esc - (sum / (int32_t)(MATRIX_COLS - 1U));
+    if (diff < 0) diff = -diff;
+    return diff >= 400;
+}
+
 static inline void set_key_state(key_state_t *k, hot_key_t *h, uint8_t r, uint8_t c, uint8_t new_state, uint16_t guard_scans) {
     if (new_state == k->pressed) return;
     if (h->guard_cnt > 0U) return;

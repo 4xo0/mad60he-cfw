@@ -73,6 +73,7 @@ void     scanner_apply_adc_timing(void);
 void     scanner_update_timing_cache(void);
 void     scanner_recompute_inv_spans(void);
 void     scanner_calibrate_top(void);
+bool     scanner_esc_held_on_boot(uint16_t saved_esc_top);
 void     scanner_sample_env(uint8_t full);
 void     scanner_pause(void);
 void     scanner_resume(void);

@@ -111,9 +111,11 @@ uint32_t micros(void) {
 
 /* Bootloader jump sequence matching stock FUN_080266e4 */
 __attribute__((cold)) void bootloader_jump(void) {
-    /* Soft-disconnect USB so host sees clean detach */
-    USB_OTG_D->DCTL |= (1UL << 1); /* SDIS */
-    delay_ms(20);
+    /* Soft-disconnect USB if already clocked so host sees clean detach */
+    if (RCC->AHB1ENR & (1UL << 29)) {
+        USB_OTG_D->DCTL |= (1UL << 1); /* SDIS */
+        delay_ms(20);
+    }
 
     /* Write DuckBread bootloader magic at top of 128 KB SRAM */
     *(__IO uint32_t *)0x2001FFFCUL = 0x96969696UL;
