@@ -131,6 +131,8 @@ class STM32F405Emu:
         self.flash_cr = 1 << 31
         self.flash_erases = 0
         self.flash_writes = 0
+        self.erased_sectors = []
+        self.optcr_writes = 0
         self._sector7_dirty = False
 
         self.gintsts = 0
@@ -166,6 +168,7 @@ class STM32F405Emu:
         self.uc.hook_add(UC_HOOK_MEM_WRITE, self._on_rcc_write, begin=RCC_BASE, end=RCC_BASE + 0x10)
         self.uc.hook_add(UC_HOOK_MEM_READ, self._on_flash_reg_read, begin=FLASH_REG_BASE, end=FLASH_REG_BASE + 0x18)
         self.uc.hook_add(UC_HOOK_MEM_WRITE, self._on_flash_reg_write, begin=FLASH_REG_BASE, end=FLASH_REG_BASE + 0x18)
+        self.uc.hook_add(UC_HOOK_MEM_WRITE, self._on_protected_flash_write, begin=FLASH_BASE, end=CFG_BASE - 1)
         self.uc.hook_add(UC_HOOK_MEM_WRITE, self._on_cfg_flash_write, begin=CFG_BASE, end=CFG_BASE + CFG_SIZE - 1)
         self.uc.hook_add(UC_HOOK_MEM_WRITE, self._on_adc_write, begin=ADC1_BASE, end=ADC1_BASE + 0x10)
         self.uc.hook_add(UC_HOOK_MEM_READ, self._on_dma_read, begin=DMA2_BASE + 0x14, end=DMA2_BASE + 0x17)
@@ -234,16 +237,24 @@ class STM32F405Emu:
                 return
             if (value & (1 << 1)) and (value & (1 << 16)):
                 snb = (value >> 3) & 0xF
-                if snb == 7:
-                    self.sector7[:] = b"\xff" * CFG_SIZE
-                    uc.mem_write(CFG_BASE, bytes(self.sector7))
-                    self.flash_erases += 1
-                    self._sector7_dirty = False
+                self.erased_sectors.append(snb)
+                if snb != 7:
+                    raise RuntimeError(f"Forbidden flash sector erase: SNB={snb}")
+                self.sector7[:] = b"\xff" * CFG_SIZE
+                uc.mem_write(CFG_BASE, bytes(self.sector7))
+                self.flash_erases += 1
+                self._sector7_dirty = False
                 value &= ~(1 << 16)
             if self._sector7_dirty and not (value & 1):
                 uc.mem_write(CFG_BASE, bytes(self.sector7))
                 self._sector7_dirty = False
             self.flash_cr = value
+        elif off == 0x14:  # OPTCR
+            self.optcr_writes += 1
+            raise RuntimeError(f"Forbidden write to FLASH->OPTCR (0x{value:08x})")
+
+    def _on_protected_flash_write(self, uc, access, addr, size, value, user_data):
+        raise RuntimeError(f"Forbidden write to protected flash 0x{addr:08x} (val=0x{value:08x})")
 
     def _on_cfg_flash_write(self, uc, access, addr, size, value, user_data):
         if (self.flash_cr & (1 << 31)) or not (self.flash_cr & 1):

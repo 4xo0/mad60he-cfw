@@ -21,6 +21,7 @@ from stm32_emu import (
 )
 
 FW_LIVE = ROOT / "build" / "obj_mad60_open" / "mad60_open.raw.bin"
+FW_IAP = ROOT / "build" / "mad60_open.bin"
 FW_SANDBOX = ROOT / "build" / "obj_mad60_open_sandbox" / "mad60_open_sandbox.raw.bin"
 
 # Matrix indices (row * 14 + col)
@@ -576,6 +577,51 @@ class Mad60FirmwareTests(unittest.TestCase):
         e.set_key_adc(IDX_W, 2600)
         e.step_scans(36)  # >32 scans @ 16 kHz, <48 scans @ 24 kHz
         self.assertEqual(read_key(e, IDX_W)[2], 0)
+
+    def test_19_bootloader_and_app_flash_protected(self):
+        # Validate IAP image header, checksum, and Sector 5 size ceiling (<= 128 KB)
+        iap = FW_IAP.read_bytes()
+        app_vid, app_pid, boot_vid, boot_pid = struct.unpack_from(">HHHH", iap, 0)
+        fw_len = struct.unpack_from(">I", iap, 10)[0]
+        fw_body = iap[14 : 14 + fw_len]
+        stored_chk = struct.unpack_from(">I", iap, 14 + fw_len)[0]
+        self.assertEqual((app_vid, app_pid, boot_vid, boot_pid), (0x373B, 0x1053, 0x373B, 0x201F))
+        self.assertEqual(18 + fw_len, len(iap))
+        self.assertLessEqual(fw_len, 128 * 1024)
+        self.assertEqual(stored_chk, (0x55555555 - sum(fw_body)) & 0xFFFFFFFF)
+
+        # Force full Sector 7 wrap-erase + save + bootloader jump; bootloader/app flash & OPTCR must remain untouched
+        full_s7 = bytearray(b"\x00" * (128 * 1024))
+        e = booted_emu(sector7_data=bytes(full_s7))
+        boot_before = bytes(e.uc.mem_read(0x08000000, 128 * 1024))
+        app_before = bytes(e.uc.mem_read(0x08020000, 128 * 1024))
+
+        r = e.vendor_cmd([0x05])
+        self.assertEqual(r[1], 1)
+        self.assertEqual(e.erased_sectors, [7])
+        self.assertEqual(e.optcr_writes, 0)
+        self.assertEqual(bytes(e.uc.mem_read(0x08000000, 128 * 1024)), boot_before)
+        self.assertEqual(bytes(e.uc.mem_read(0x08020000, 128 * 1024)), app_before)
+
+    def test_20_stack_headroom_and_no_magic_clobber(self):
+        e = STM32F405Emu(FW_LIVE)
+        # Paint stack + reserved bootloader magic area with canary before Reset_Handler
+        e.uc.mem_write(0x20001000, b"\xa5" * (0x20020000 - 0x20001000))
+        e.boot()
+        e.usb_reset_and_enumerate()
+        e.vendor_cmd([0x05])  # largest stack frame: flash_blob_t on stack
+        e.vendor_cmd([0x04])  # scanner_calibrate_top acc/lo/hi arrays on stack
+        e.set_key_adc(IDX_W, 2600 - 600)
+        e.step_scans(10)
+
+        # Reserved 16-byte bootloader magic region (0x2001FFF0..0x2001FFFF) untouched in normal op
+        self.assertEqual(bytes(e.uc.mem_read(0x2001FFF0, 16)), b"\xa5" * 16)
+
+        # Measure peak stack usage from top of stack (0x2001FFF0) downward
+        sram = bytes(e.uc.mem_read(0x20001000, 0x2001FFF0 - 0x20001000))
+        first_used = next(i for i, b in enumerate(sram) if b != 0xA5)
+        peak_stack_bytes = len(sram) - first_used
+        self.assertLess(peak_stack_bytes, 16 * 1024, f"Stack used {peak_stack_bytes} B")
 
 
 def write_badge_and_report(results, elapsed_s):
