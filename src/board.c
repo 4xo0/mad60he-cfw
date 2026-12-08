@@ -13,7 +13,7 @@ static void gpio_set_mode(GPIO_TypeDef *port, uint8_t pin, uint8_t mode, uint8_t
     }
 }
 
-void board_init(void) {
+__attribute__((cold)) void board_init(void) {
     /* 168 MHz PLL from 16 MHz HSE (matches stock clock tree) */
     RCC->APB1ENR |= (1UL << 28);   /* PWREN */
     PWR->CR = 0x0000C000UL;        /* Regulator Voltage Scale 1 (168 MHz) */
@@ -51,7 +51,7 @@ void board_init(void) {
     /* Enable SYSCFG clock */
     RCC->APB2ENR |= (1UL << 14);
 
-    /* 2. Enable DWT cycle counter for exact sub-microsecond timing */
+    /* DWT cycle counter */
     COREDEBUG_DEMCR |= (1UL << 24); /* TRCENA */
     DWT_CYCCNT = 0;
     DWT_CTRL |= 1UL;
@@ -77,16 +77,17 @@ void board_init(void) {
     GPIOD->BSRR = (1UL<<2);
     GPIOB->BSRR = (1UL<<3)|(1UL<<4)|(1UL<<5)|(1UL<<6);
 
+    /* Medium drive (25 MHz) cuts switching coupling into PA0..PA3/PA7 */
     const uint8_t pa_cols[] = {8, 9, 10, 11, 12, 15};
     for (unsigned i = 0; i < sizeof(pa_cols); i++)
-        gpio_set_mode(GPIOA, pa_cols[i], 1, 2, 0, 0);
+        gpio_set_mode(GPIOA, pa_cols[i], 1, 1, 0, 0);
     const uint8_t pc_cols[] = {10, 11, 12};
     for (unsigned i = 0; i < sizeof(pc_cols); i++)
-        gpio_set_mode(GPIOC, pc_cols[i], 1, 2, 0, 0);
-    gpio_set_mode(GPIOD, 2, 1, 2, 0, 0);
+        gpio_set_mode(GPIOC, pc_cols[i], 1, 1, 0, 0);
+    gpio_set_mode(GPIOD, 2, 1, 1, 0, 0);
     const uint8_t pb_cols[] = {3, 4, 5, 6};
     for (unsigned i = 0; i < sizeof(pb_cols); i++)
-        gpio_set_mode(GPIOB, pb_cols[i], 1, 2, 0, 0);
+        gpio_set_mode(GPIOB, pb_cols[i], 1, 1, 0, 0);
 }
 
 void delay_cycles(uint32_t cycles) {
@@ -108,8 +109,8 @@ uint32_t micros(void) {
     return DWT_CYCCNT / CYCLES_US;
 }
 
-/* Exact verified bootloader jump sequence from stock FUN_080266e4 */
-void bootloader_jump(void) {
+/* Bootloader jump sequence matching stock FUN_080266e4 */
+__attribute__((cold)) void bootloader_jump(void) {
     /* Soft-disconnect USB so host sees clean detach */
     USB_OTG_D->DCTL |= (1UL << 1); /* SDIS */
     delay_ms(20);

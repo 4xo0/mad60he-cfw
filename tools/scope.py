@@ -97,10 +97,33 @@ def cmd_noise(dev, key_idx: int, n: int):
     )
 
 
+def cmd_perf(dev):
+    r = xfer(dev, bytes([0x0E]))
+    if r[0] != 0x0E:
+        print("Perf command (0x0E) not supported by this firmware.")
+        return r
+    sof_locked = r[1]
+    scan_hz, sof_hz, ph_err, cyc_avg, cyc_max, nom_per, rest_dev_q4 = struct.unpack_from("<HHhHHHH", r, 2)
+    overruns, ep1_tx, ep1_ch = struct.unpack_from("<III", r, 16)
+    in_off_cyc, in_off_valid, pipe24 = struct.unpack_from("<HBB", r, 28)
+    cpu_pct = (100.0 * cyc_avg / nom_per) if nom_per else 0.0
+    peak_pct = (100.0 * cyc_max / nom_per) if nom_per else 0.0
+    in_str = f"{in_off_cyc} cyc ({in_off_cyc/168.0:.1f} us)" if in_off_valid else "unmeasured"
+    mode_str = "PIPELINED-24K" if pipe24 else "STD"
+    print(
+        f"PERF [{mode_str}] | Scan={scan_hz} Hz | USB_SOF={sof_hz} Hz (locked={sof_locked}, phase_err={ph_err:+d} cyc / {ph_err/168.0:+.2f} us)\n"
+        f"     | Col CPU: avg={cyc_avg}/{nom_per} cyc ({cpu_pct:.1f}%), peak={cyc_max}/{nom_per} cyc ({peak_pct:.1f}%)\n"
+        f"     | DMA overruns={overruns} | Max rest dev={rest_dev_q4/16.0:.2f} LSB (all 61 keys)\n"
+        f"     | EP1 tx={ep1_tx} (ISR-chained={ep1_ch}) | xHCI IN offset={in_str}"
+    )
+    return r
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("info")
+    sub.add_parser("perf")
     sub.add_parser("dump")
     pn = sub.add_parser("noise")
     pn.add_argument("key", type=int, nargs="?", default=44)
@@ -135,6 +158,8 @@ def main():
     try:
         if args.cmd == "info":
             cmd_info(dev)
+        elif args.cmd == "perf":
+            cmd_perf(dev)
         elif args.cmd == "dump":
             cmd_dump(dev)
         elif args.cmd == "noise":

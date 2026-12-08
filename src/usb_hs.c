@@ -65,7 +65,7 @@ static const uint8_t dev_desc[18] = {
     64,               /* bMaxPacketSize0 (64 required for HS) */
     0x3B, 0x37,       /* idVendor  = 0x373B */
     0x53, 0x10,       /* idProduct = 0x1053 */
-    0x00, 0x02,       /* bcdDevice = 2.00 (Open CFW) */
+    0x00, 0x05,       /* bcdDevice = 5.00 (Open CFW v5) */
     1, 2, 0,          /* iManufacturer, iProduct, iSerial */
     1                 /* bNumConfigurations */
 };
@@ -111,6 +111,19 @@ static volatile bool g_ep0_wait_out_data = false;
 static uint8_t g_vendor_rx_buf[32];
 static volatile bool g_vendor_rx_flag = false;
 
+/* Double-buffered ISR-chained EP1 IN queue (16-byte NKRO, 4-byte aligned) */
+static uint32_t g_ep1_queued_words[4];
+static volatile uint8_t g_ep1_queued = 0;
+
+volatile uint32_t g_usb_sof_cnt         = 0;
+volatile uint32_t g_usb_ep1_tx_cnt      = 0;
+volatile uint32_t g_usb_ep1_chain_cnt   = 0;
+volatile uint16_t g_usb_in_offset_cyc   = 0;
+volatile uint8_t  g_usb_in_offset_valid = 0;
+static volatile uint32_t g_usb_sof_cyccnt = 0;
+
+__attribute__((weak)) void usb_on_sof_isr(void) {}
+
 static void flush_tx_fifo(uint32_t num) {
     USB_OTG_G->GRSTCTL = (1UL << 5) | (num << 6);
     while (USB_OTG_G->GRSTCTL & (1UL << 5)) {}
@@ -121,14 +134,26 @@ static void flush_rx_fifo(void) {
     while (USB_OTG_G->GRSTCTL & (1UL << 4)) {}
 }
 
-static void ep0_arm_out(void) {
+static inline void ep0_arm_out(void) {
     USB_OTG_OUT(0)->TSIZ = (3UL << 29) | (1UL << 19) | 64UL;
     USB_OTG_OUT(0)->CTL |= (1UL << 31) | (1UL << 26); /* EPENA | CNAK */
 }
 
-static void ep2_arm_out(void) {
+static inline void ep2_arm_out(void) {
     USB_OTG_OUT(2)->TSIZ = (1UL << 19) | 32UL;
     USB_OTG_OUT(2)->CTL |= (1UL << 31) | (1UL << 26); /* EPENA | CNAK */
+}
+
+/* 4-word FIFO write for 16-byte NKRO EP1 IN */
+static inline void ep1_in_write_words(const uint32_t w[4]) {
+    USB_OTG_INEndpoint_TypeDef *in = USB_OTG_IN(1);
+    in->TSIZ = (1UL << 19) | 16UL;
+    in->CTL |= (1UL << 31) | (1UL << 26); /* EPENA | CNAK */
+    __IO uint32_t *fifo = USB_OTG_FIFO(1);
+    *fifo = w[0];
+    *fifo = w[1];
+    *fifo = w[2];
+    *fifo = w[3];
 }
 
 static void ep_in_write(uint8_t ep, const uint8_t *data, uint16_t len) {
@@ -218,10 +243,29 @@ static void handle_setup(void) {
                 USB_OTG_D->DAINTMSK = (1UL<<0)|(1UL<<1)|(1UL<<2)|(1UL<<16)|(1UL<<18);
                 g_ep_in_busy[1] = false;
                 g_ep_in_busy[2] = false;
+                g_ep1_queued    = 0;
                 ep2_arm_out();
                 g_configured = true;
             } else {
                 g_configured = false;
+                g_ep1_queued = 0;
+            }
+            ep0_status_in();
+            return;
+        } else if (bReq == 0x01U && (bmReq & 0x1FU) == 0x02U && wVal == 0U) {
+            /* CLEAR_FEATURE(ENDPOINT_HALT) */
+            uint8_t ep = (uint8_t)(wIdx & 0x0FU);
+            if (wIdx & 0x80U) {
+                if (ep == 1U || ep == 2U) {
+                    USB_OTG_IN(ep)->CTL &= ~(1UL << 21);
+                    USB_OTG_IN(ep)->CTL |= (1UL << 28); /* SD0PID */
+                    g_ep_in_busy[ep] = false;
+                    if (ep == 1U) g_ep1_queued = 0;
+                }
+            } else if (ep == 2U) {
+                USB_OTG_OUT(2)->CTL &= ~(1UL << 21);
+                USB_OTG_OUT(2)->CTL |= (1UL << 28);
+                ep2_arm_out();
             }
             ep0_status_in();
             return;
@@ -253,8 +297,8 @@ static void handle_setup(void) {
             ep0_send(&p1, 1, wLen);
             return;
         } else if (bReq == 0x01U) { /* GET_REPORT */
-            static const uint8_t z8[8] = {0};
-            ep0_send(z8, 8, wLen);
+            static const uint8_t z16[16] = {0};
+            ep0_send(z16, 16, wLen);
             return;
         }
     }
@@ -264,11 +308,74 @@ static void handle_setup(void) {
 void OTG_HS_IRQHandler(void) {
     uint32_t g = USB_OTG_G->GINTSTS & USB_OTG_G->GINTMSK;
 
+    /* Start-of-Microframe (8,000 Hz = every 125.000 us) */
+    if (g & (1UL << 3)) {
+        USB_OTG_G->GINTSTS = (1UL << 3);
+        g_usb_sof_cyccnt = DWT_CYCCNT;
+        g_usb_sof_cnt++;
+        usb_on_sof_isr();
+    }
+
+    /* IN endpoint interrupts */
+    if (g & (1UL << 18)) {
+        uint32_t daint = (USB_OTG_D->DAINT & USB_OTG_D->DAINTMSK) & 0xFFFFUL;
+        if (daint & (1UL << 1)) {
+            uint32_t i1 = USB_OTG_IN(1)->INT;
+            USB_OTG_IN(1)->INT = i1;
+            if (i1 & (1UL << 0)) { /* XFRC */
+                /* Track host EP1 IN offset relative to SOF */
+                uint32_t dt = DWT_CYCCNT - g_usb_sof_cyccnt;
+                if (dt < 21000UL) {
+                    if (!g_usb_in_offset_valid) {
+                        g_usb_in_offset_cyc   = (uint16_t)dt;
+                        g_usb_in_offset_valid = 1U;
+                    } else {
+                        int32_t cur = (int32_t)g_usb_in_offset_cyc;
+                        int32_t err = (int32_t)dt - cur;
+                        if (err > 10500)  err -= 21000;
+                        if (err < -10500) err += 21000;
+                        cur += (err >> 3);
+                        if (cur < 0) cur += 21000;
+                        else if (cur >= 21000) cur -= 21000;
+                        g_usb_in_offset_cyc = (uint16_t)cur;
+                    }
+                }
+                if (g_ep1_queued) {
+                    g_ep1_queued = 0;
+                    ep1_in_write_words(g_ep1_queued_words);
+                    g_usb_ep1_tx_cnt++;
+                    g_usb_ep1_chain_cnt++;
+                } else {
+                    g_ep_in_busy[1] = false;
+                }
+            }
+        }
+        if (daint & (1UL << 2)) {
+            uint32_t i2 = USB_OTG_IN(2)->INT;
+            USB_OTG_IN(2)->INT = i2;
+            if (i2 & (1UL << 0)) g_ep_in_busy[2] = false;
+        }
+        if (daint & (1UL << 0)) {
+            uint32_t i0 = USB_OTG_IN(0)->INT;
+            USB_OTG_IN(0)->INT = i0;
+            if (i0 & (1UL << 0)) {
+                if (g_ep0_tx_rem > 0) {
+                    ep0_send_next();
+                } else {
+                    ep0_arm_out();
+                }
+            }
+        }
+    }
+
     /* USB Reset */
     if (g & (1UL << 12)) {
         USB_OTG_G->GINTSTS = (1UL << 12);
         g_configured = false;
+        g_usb_in_offset_valid = 0;
+        g_usb_in_offset_cyc   = 0;
         g_ep_in_busy[0] = g_ep_in_busy[1] = g_ep_in_busy[2] = false;
+        g_ep1_queued = 0;
         g_ep0_tx_ptr = 0;
         g_ep0_tx_rem = 0;
         g_ep0_wait_out_data = false;
@@ -353,41 +460,14 @@ void OTG_HS_IRQHandler(void) {
             uint32_t o2 = USB_OTG_OUT(2)->INT;
             USB_OTG_OUT(2)->INT = o2;
             if (o2 & (1UL << 0)) { /* XFRC */
-                /* Defer re-arm when a valid packet is unread so USB NAKs bursts safely */
                 if (!g_vendor_rx_flag) ep2_arm_out();
             }
         }
     }
-
-    /* IN Endpoint Interrupts */
-    if (g & (1UL << 18)) {
-        uint32_t daint = (USB_OTG_D->DAINT & USB_OTG_D->DAINTMSK) & 0xFFFFUL;
-        if (daint & (1UL << 0)) {
-            uint32_t i0 = USB_OTG_IN(0)->INT;
-            USB_OTG_IN(0)->INT = i0;
-            if (i0 & (1UL << 0)) {
-                if (g_ep0_tx_rem > 0) {
-                    ep0_send_next();
-                } else {
-                    ep0_arm_out();
-                }
-            }
-        }
-        if (daint & (1UL << 1)) {
-            uint32_t i1 = USB_OTG_IN(1)->INT;
-            USB_OTG_IN(1)->INT = i1;
-            if (i1 & (1UL << 0)) g_ep_in_busy[1] = false;
-        }
-        if (daint & (1UL << 2)) {
-            uint32_t i2 = USB_OTG_IN(2)->INT;
-            USB_OTG_IN(2)->INT = i2;
-            if (i2 & (1UL << 0)) g_ep_in_busy[2] = false;
-        }
-    }
 }
 
-void usb_hs_init(void) {
-    /* Exact verified sequence from stock FUN_080300d0 */
+__attribute__((cold)) void usb_hs_init(void) {
+    /* Init sequence matching stock FUN_080300d0 */
     RCC->AHB1ENR |= (1UL << 29);   /* OTGHSEN */
     RCC->AHB1LPENR |= (1UL << 29);
     RCC->AHB1RSTR |= (1UL << 29);
@@ -428,33 +508,57 @@ void usb_hs_init(void) {
     flush_tx_fifo(0x10);
     flush_rx_fifo();
 
-    /* Clear and enable interrupts: RXFLVL(4), USBRST(12), ENUMDNE(13), IEPINT(18), OEPINT(19) */
+    /* Clear and enable interrupts: SOF(3), RXFLVL(4), USBRST(12), ENUMDNE(13), IEPINT(18), OEPINT(19) */
     USB_OTG_G->GINTSTS = 0xFFFFFFFFUL;
-    USB_OTG_G->GINTMSK = (1UL<<4) | (1UL<<12) | (1UL<<13) | (1UL<<18) | (1UL<<19);
+    USB_OTG_G->GINTMSK = (1UL<<3) | (1UL<<4) | (1UL<<12) | (1UL<<13) | (1UL<<18) | (1UL<<19);
     USB_OTG_G->GAHBCFG = 1UL; /* GINTMSK */
 
     /* Connect pull-up (clear SDIS) */
     USB_OTG_D->DCTL &= ~(1UL << 1);
 
-    nvic_enable_irq(OTG_HS_IRQn, 2);
+    nvic_enable_irq(OTG_HS_IRQn, 1);
 }
 
 bool usb_hs_configured(void) {
     return g_configured;
 }
 
-bool usb_send_keyboard(const uint8_t report[16]) {
-    if (!g_configured || g_ep_in_busy[1]) return false;
+void usb_submit_keyboard(const uint8_t report[16]) {
+    if (!g_configured) return;
+
+    uint32_t w[4];
+    w[0] = (uint32_t)report[0]  | ((uint32_t)report[1]  << 8) | ((uint32_t)report[2]  << 16) | ((uint32_t)report[3]  << 24);
+    w[1] = (uint32_t)report[4]  | ((uint32_t)report[5]  << 8) | ((uint32_t)report[6]  << 16) | ((uint32_t)report[7]  << 24);
+    w[2] = (uint32_t)report[8]  | ((uint32_t)report[9]  << 8) | ((uint32_t)report[10] << 16) | ((uint32_t)report[11] << 24);
+    w[3] = (uint32_t)report[12] | ((uint32_t)report[13] << 8) | ((uint32_t)report[14] << 16) | ((uint32_t)report[15] << 24);
+
     __asm volatile("cpsid i");
-    if (g_ep_in_busy[1]) { __asm volatile("cpsie i"); return false; }
-    g_ep_in_busy[1] = true;
-    ep_in_write(1, report, 16);
+    if (!g_configured) {
+        __asm volatile("cpsie i");
+        return;
+    }
+    if (!g_ep_in_busy[1]) {
+        g_ep_in_busy[1] = true;
+        g_ep1_queued    = 0;
+        ep1_in_write_words(w);
+        g_usb_ep1_tx_cnt++;
+    } else {
+        /* Overwrite queued latest state; OTG_HS_IRQHandler fires it immediately on XFRC */
+        g_ep1_queued_words[0] = w[0];
+        g_ep1_queued_words[1] = w[1];
+        g_ep1_queued_words[2] = w[2];
+        g_ep1_queued_words[3] = w[3];
+        g_ep1_queued = 1;
+    }
     __asm volatile("cpsie i");
-    return true;
 }
 
 bool usb_vendor_rx_available(void) {
     return g_vendor_rx_flag;
+}
+
+bool usb_vendor_tx_ready(void) {
+    return g_configured && !g_ep_in_busy[2];
 }
 
 void usb_vendor_rx_read(uint8_t out[32]) {
@@ -466,14 +570,12 @@ void usb_vendor_rx_read(uint8_t out[32]) {
 }
 
 bool usb_vendor_tx(const uint8_t data[32]) {
-    if (!g_configured) return false;
-    /* Wait briefly (~2 ms max) if previous EP2 IN reply is still finishing */
-    uint32_t t0 = DWT_CYCCNT;
-    while (g_ep_in_busy[2]) {
-        if (!g_configured || (uint32_t)(DWT_CYCCNT - t0) >= (2000UL * CYCLES_US)) return false;
-    }
+    if (!g_configured || g_ep_in_busy[2]) return false;
     __asm volatile("cpsid i");
-    if (!g_configured || g_ep_in_busy[2]) { __asm volatile("cpsie i"); return false; }
+    if (!g_configured || g_ep_in_busy[2]) {
+        __asm volatile("cpsie i");
+        return false;
+    }
     g_ep_in_busy[2] = true;
     ep_in_write(2, data, 32);
     __asm volatile("cpsie i");

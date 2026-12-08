@@ -9,6 +9,15 @@ void Default_Handler(void) {
     }
 }
 
+/* Reset MCU on unhandled fault */
+void Fault_Handler(void) {
+    __asm volatile("dsb");
+    SCB_AIRCR = 0x05FA0004UL;
+    while (1) {
+        __asm volatile("nop");
+    }
+}
+
 void Reset_Handler(void) {
     /* Set VTOR to app base 0x08020000 */
     SCB_VTOR = 0x08020000UL;
@@ -38,8 +47,10 @@ void Reset_Handler(void) {
         *dst++ = 0;
     }
 
+    __asm volatile("dsb\n isb");
+
     main();
-    while (1) {}
+    Fault_Handler();
 }
 
 void OTG_HS_IRQHandler(void) __attribute__((weak, alias("Default_Handler")));
@@ -49,11 +60,11 @@ __attribute__((section(".isr_vector"), used))
 const uint32_t g_pfnVectors[16 + 82] = {
     (uint32_t)&_estack,             /*  0: Initial MSP */
     (uint32_t)Reset_Handler,        /*  1: Reset */
-    (uint32_t)Default_Handler,      /*  2: NMI */
-    (uint32_t)Default_Handler,      /*  3: HardFault */
-    (uint32_t)Default_Handler,      /*  4: MemManage */
-    (uint32_t)Default_Handler,      /*  5: BusFault */
-    (uint32_t)Default_Handler,      /*  6: UsageFault */
+    (uint32_t)Fault_Handler,        /*  2: NMI */
+    (uint32_t)Fault_Handler,        /*  3: HardFault */
+    (uint32_t)Fault_Handler,        /*  4: MemManage */
+    (uint32_t)Fault_Handler,        /*  5: BusFault */
+    (uint32_t)Fault_Handler,        /*  6: UsageFault */
     0, 0, 0, 0,                     /*  7..10: Reserved */
     (uint32_t)Default_Handler,      /* 11: SVCall */
     (uint32_t)Default_Handler,      /* 12: DebugMon */
