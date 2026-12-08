@@ -1,5 +1,7 @@
+import hashlib
 import struct
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -576,13 +578,15 @@ class Mad60FirmwareTests(unittest.TestCase):
         self.assertEqual(read_key(e, IDX_W)[2], 0)
 
 
-def write_badge(passed, total):
-    ok = passed == total and total > 0
-    val = f"{passed}/{total} passing" if ok else f"{passed}/{total} failed"
-    color = "#2ea043" if ok else "#d73a49"
+def write_badge_and_report(results, elapsed_s):
+    total = len(results)
+    passed = sum(1 for _, ok in results if ok)
+    all_ok = passed == total and total > 0
+    val = f"{passed}/{total} passing" if all_ok else f"{passed}/{total} failed"
+    color = "#2ea043" if all_ok else "#d73a49"
     lw, rw = 88, 96
     w = lw + rw
-    svg = (
+    badge = (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="20" role="img" aria-label="unicorn tests: {val}">'
         f'<clipPath id="r"><rect width="{w}" height="20" rx="3" fill="#fff"/></clipPath>'
         f'<g clip-path="url(#r)">'
@@ -594,15 +598,56 @@ def write_badge(passed, total):
         f'<text x="{lw + rw / 2:.1f}" y="14">{val}</text>'
         f'</g></svg>\n'
     )
-    (Path(__file__).resolve().parent / "badge.svg").write_text(svg, encoding="utf-8")
+    out_dir = Path(__file__).resolve().parent
+    (out_dir / "badge.svg").write_text(badge, encoding="utf-8")
+
+    fw_raw = FW_LIVE.read_bytes()
+    fw_sha = hashlib.sha256(fw_raw).hexdigest()[:12]
+    cols = 2
+    rows_n = (total + cols - 1) // cols
+    row_h = 22
+    pad_x, top_h, foot_h = 16, 44, 28
+    col_w = 370
+    rw_svg = pad_x * 2 + col_w * cols
+    rh_svg = top_h + rows_n * row_h + foot_h
+
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{rw_svg}" height="{rh_svg}" viewBox="0 0 {rw_svg} {rh_svg}">',
+        f'<rect width="{rw_svg}" height="{rh_svg}" rx="6" fill="#0d1117" stroke="#30363d"/>',
+        f'<g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12">',
+        f'<text x="{pad_x}" y="27" fill="#e6edf3" font-weight="600">mad60_open.raw.bin — Cortex-M4 Unicorn Suite</text>',
+        f'<text x="{rw_svg - pad_x}" y="27" text-anchor="end" fill="{color}" font-weight="600">{val} ({elapsed_s:.2f}s)</text>',
+        f'<line x1="{pad_x}" y1="36" x2="{rw_svg - pad_x}" y2="36" stroke="#21262d"/>',
+    ]
+    for i, (name, ok) in enumerate(results):
+        col = i // rows_n
+        row = i % rows_n
+        x = pad_x + col * col_w
+        y = top_h + 15 + row * row_h
+        label = name.split("_", 2)[2] if name.startswith("test_") else name
+        st_col = "#3fb950" if ok else "#f85149"
+        st_txt = "PASS" if ok else "FAIL"
+        lines.append(f'<text x="{x}" y="{y}" fill="{st_col}" font-weight="600">{st_txt}</text>')
+        lines.append(f'<text x="{x + 42}" y="{y}" fill="#c9d1d9">{label}</text>')
+
+    fy = rh_svg - 10
+    lines.append(f'<line x1="{pad_x}" y1="{fy - 16}" x2="{rw_svg - pad_x}" y2="{fy - 16}" stroke="#21262d"/>')
+    lines.append(
+        f'<text x="{pad_x}" y="{fy}" fill="#8b949e" font-size="11">'
+        f'binary: {len(fw_raw):,} B  sha256: {fw_sha}  cmd: python tests/test_firmware.py</text>'
+    )
+    lines.append("</g></svg>\n")
+    (out_dir / "report.svg").write_text("\n".join(lines), encoding="utf-8")
 
 
 if __name__ == "__main__":
     gen_badge = "--badge" in sys.argv
     argv = [a for a in sys.argv if a != "--badge"]
+    t0 = time.perf_counter()
     res = unittest.main(argv=argv, verbosity=2, exit=False).result
+    elapsed = time.perf_counter() - t0
     if gen_badge:
-        total = res.testsRun
-        passed = total - len(res.failures) - len(res.errors)
-        write_badge(passed, total)
+        bad = {t.id().split(".")[-1] for t, _ in res.failures + res.errors}
+        names = sorted(m for m in dir(Mad60FirmwareTests) if m.startswith("test_"))
+        write_badge_and_report([(n, n not in bad) for n in names], elapsed)
     sys.exit(0 if res.wasSuccessful() else 1)
