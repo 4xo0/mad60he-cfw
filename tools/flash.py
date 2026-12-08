@@ -115,7 +115,7 @@ def flash(info):
     if not boot_path:
         print("Keyboard in app mode, jumping to bootloader...")
         if not reboot_to_bootloader():
-            raise RuntimeError("MAD60 HE not found in app mode or bootloader mode (hold ESC on plug-in for recovery).")
+            raise RuntimeError("MAD60 HE not found in app mode (373B:1053) or bootloader mode (373B:201F).")
         boot_path = wait_for_bootloader(10.0)
         if not boot_path:
             raise RuntimeError("Timed out waiting for 0x373B:0x201F bootloader.")
