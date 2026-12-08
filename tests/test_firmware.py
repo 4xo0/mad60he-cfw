@@ -576,5 +576,33 @@ class Mad60FirmwareTests(unittest.TestCase):
         self.assertEqual(read_key(e, IDX_W)[2], 0)
 
 
+def write_badge(passed, total):
+    ok = passed == total and total > 0
+    val = f"{passed}/{total} passing" if ok else f"{passed}/{total} failed"
+    color = "#2ea043" if ok else "#d73a49"
+    lw, rw = 88, 96
+    w = lw + rw
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="20" role="img" aria-label="unicorn tests: {val}">'
+        f'<clipPath id="r"><rect width="{w}" height="20" rx="3" fill="#fff"/></clipPath>'
+        f'<g clip-path="url(#r)">'
+        f'<rect width="{lw}" height="20" fill="#24292f"/>'
+        f'<rect x="{lw}" width="{rw}" height="20" fill="{color}"/>'
+        f'</g>'
+        f'<g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11">'
+        f'<text x="{lw / 2:.1f}" y="14">unicorn tests</text>'
+        f'<text x="{lw + rw / 2:.1f}" y="14">{val}</text>'
+        f'</g></svg>\n'
+    )
+    (Path(__file__).resolve().parent / "badge.svg").write_text(svg, encoding="utf-8")
+
+
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    gen_badge = "--badge" in sys.argv
+    argv = [a for a in sys.argv if a != "--badge"]
+    res = unittest.main(argv=argv, verbosity=2, exit=False).result
+    if gen_badge:
+        total = res.testsRun
+        passed = total - len(res.failures) - len(res.errors)
+        write_badge(passed, total)
+    sys.exit(0 if res.wasSuccessful() else 1)
