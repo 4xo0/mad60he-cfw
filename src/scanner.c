@@ -29,14 +29,15 @@ cfw_config_t g_cfg = {
 #define CCM_BSS __attribute__((section(".ccm_bss")))
 
 /* Column-major 16-byte hot key state */
-#define HK_PRESSED    (1U << 0)
-#define HK_RT_ACTIVE  (1U << 1)
-#define HK_POLARITY   (1U << 2)
-#define HK_HAS_TRAVEL (1U << 3)
+#define HK_PRESSED     (1U << 0)
+#define HK_RT_ACTIVE   (1U << 1)
+#define HK_POLARITY    (1U << 2)
+#define HK_HAS_TRAVEL  (1U << 3)
+#define HK_GUARD_BLOCK (1U << 4)
 
 typedef struct {
     int32_t  filt_q8;       /* Q8 filter state */
-    int32_t  cal_top_q8;    /* Q8 resting baseline */
+    int32_t  active_th_q8;  /* Q8 rest threshold: cal_top_q8 -/+ rest_floor_q8 */
     uint16_t rest_floor_q8; /* Per-key resting floor in Q8 */
     uint16_t guard_cnt;     /* Chatter guard countdown */
     uint8_t  flags;         /* HK_* bitmask */
@@ -77,8 +78,8 @@ static uint32_t g_col_cyc_sum  = 0;
 static uint32_t g_col_cyc_cnt  = 0;
 static uint32_t g_col_cyc_peak = 0;
 static uint16_t g_rest_dev_acc = 0;
-static uint32_t g_prev_sof_cnt = 0;
-static uint8_t  g_guard_active = 0; /* >0 only while at least one key has guard_cnt > 0 */
+static uint32_t g_prev_sof_cnt   = 0;
+static uint16_t g_guard_col_mask = 0;
 
 static uint16_t g_guard_scans = 48;
 static uint8_t  g_snap_half   = 4; /* half-window in scans (capped at 4 inside 8-entry ring) */
@@ -147,7 +148,9 @@ static uint32_t g_bsrr_c[MATRIX_COLS];
 static uint32_t g_bsrr_d[MATRIX_COLS];
 static volatile uint8_t g_hw_running = 0;
 static uint8_t  g_proc_col   = 0;
-static uint8_t  g_drift_idx  = 0;
+static uint8_t  g_drift_r    = 0;
+static uint8_t  g_drift_c    = 0;
+static uint8_t  g_drift_div  = 0;
 static uint8_t  g_col_cnt    = 0;
 static uint8_t  g_any_acc    = 0;
 
@@ -413,8 +416,8 @@ static inline void unpack_rows_q4(const volatile uint16_t *src, uint16_t out_q4[
 static uint8_t g_socd_last = 0;
 static uint8_t g_prev_a = 0, g_prev_d = 0;
 
-static inline void key_update_inv_span(key_state_t *k, uint8_t r, uint8_t c) {
-    uint32_t floor_adc = (uint32_t)(g_hot[c][r].rest_floor_q8 >> 8);
+static inline void key_update_inv_span(key_state_t *k, const hot_key_t *h) {
+    uint32_t floor_adc = (uint32_t)(h->rest_floor_q8 >> 8);
     if (floor_adc < 4U) floor_adc = REST_FLOOR_ADC;
     uint32_t eff = (k->cal_span > (floor_adc + 180U))
                  ? (uint32_t)(k->cal_span - floor_adc)
@@ -422,10 +425,17 @@ static inline void key_update_inv_span(key_state_t *k, uint8_t r, uint8_t c) {
     k->inv_span_q14 = (1023UL << 14) / eff;
 }
 
+static inline void key_update_active_th(hot_key_t *h, const key_state_t *k) {
+    int32_t top_q8 = (int32_t)k->cal_top_q4 << 4;
+    h->active_th_q8 = (h->flags & HK_POLARITY)
+                    ? (top_q8 + (int32_t)h->rest_floor_q8)
+                    : (top_q8 - (int32_t)h->rest_floor_q8);
+}
+
 void scanner_recompute_inv_spans(void) {
     for (uint8_t r = 0; r < MATRIX_ROWS; r++)
         for (uint8_t c = 0; c < MATRIX_COLS; c++)
-            key_update_inv_span(&g_keys[r][c], r, c);
+            key_update_inv_span(&g_keys[r][c], &g_hot[c][r]);
 }
 
 void scanner_update_timing_cache(void) {
@@ -662,14 +672,14 @@ __attribute__((cold)) void scanner_calibrate_top(void) {
             for (uint8_t i = 0; i < 8U; i++) k->tr_hist[i] = 0;
 
             h->filt_q8       = (int32_t)base_q4 << 4;
-            h->cal_top_q8    = (int32_t)base_q4 << 4;
             h->rest_floor_q8 = (uint16_t)(floor_adc << 8);
             h->guard_cnt     = 0;
             h->flags         = k->polarity ? HK_POLARITY : 0U;
             h->dir_streak    = 0;
             h->snap_th_q8_hi = snap_lsb;
+            key_update_active_th(h, k);
 
-            key_update_inv_span(k, r, c);
+            key_update_inv_span(k, h);
         }
     }
 
@@ -677,7 +687,7 @@ __attribute__((cold)) void scanner_calibrate_top(void) {
     g_pressed_mask[1] = 0;
     g_pressed_mask[2] = 0;
     g_fn_pressed_cnt  = 0;
-    g_guard_active    = 0;
+    g_guard_col_mask  = 0;
     g_dma_overruns    = 0;
     g_proc_col        = dma_current_col();
     g_col_cnt         = 0;
@@ -708,69 +718,83 @@ __attribute__((cold)) bool scanner_esc_held_on_boot(uint16_t saved_esc_top) {
     return diff >= 400;
 }
 
-static inline void set_key_state(key_state_t *k, hot_key_t *h, uint8_t r, uint8_t c, uint8_t new_state, uint16_t guard_scans) {
+static __attribute__((noinline)) void set_key_state(
+    key_state_t *k, hot_key_t *h, uint8_t idx, uint8_t c, uint8_t new_state
+) {
     if (new_state == k->pressed) return;
-    if (h->guard_cnt > 0U) return;
+    if (h->guard_cnt > 0U) {
+        h->flags |= HK_GUARD_BLOCK;
+        return;
+    }
+    h->flags &= (uint8_t)~HK_GUARD_BLOCK;
+    uint16_t guard_scans = g_guard_scans;
     k->pressed   = new_state;
     h->guard_cnt = guard_scans;
-    if (guard_scans > 0U) g_guard_active++;
+    if (guard_scans > 0U) g_guard_col_mask |= (uint16_t)(1U << c);
 
-    uint8_t idx = (uint8_t)(r * MATRIX_COLS + c);
+    const uint8_t *km0 = &g_keymap[0][0][0];
     if (new_state) {
         h->flags |= HK_PRESSED;
         g_pressed_mask[idx >> 5] |= (1UL << (idx & 31U));
-        if (g_keymap[0][r][c] == KC_FN) g_fn_pressed_cnt++;
+        if (km0[idx] == KC_FN) g_fn_pressed_cnt++;
     } else {
         h->flags &= (uint8_t)~HK_PRESSED;
         g_pressed_mask[idx >> 5] &= ~(1UL << (idx & 31U));
-        if (g_keymap[0][r][c] == KC_FN && g_fn_pressed_cnt > 0U) g_fn_pressed_cnt--;
+        if (km0[idx] == KC_FN && g_fn_pressed_cnt > 0U) g_fn_pressed_cnt--;
     }
     g_matrix_dirty = 1;
 }
 
-/* Resting drift tracker: 1 key per scan to keep per-column latency flat */
+/* Resting drift tracker: 1 key every 4 scans on col 7 (division-free) */
 static __attribute__((noinline)) void scanner_drift_one_key(void) {
-    uint8_t idx = g_drift_idx;
-    if (++g_drift_idx >= MATRIX_KEYS) g_drift_idx = 0U;
-
-    uint8_t r = (uint8_t)(idx / MATRIX_COLS);
-    uint8_t c = (uint8_t)(idx % MATRIX_COLS);
+    uint8_t r = g_drift_r;
+    uint8_t c = g_drift_c;
+    if (++g_drift_c >= MATRIX_COLS) {
+        g_drift_c = 0U;
+        if (++g_drift_r >= MATRIX_ROWS) g_drift_r = 0U;
+    }
     if ((g_col_row_mask[c] & (1U << r)) == 0U) return;
 
     hot_key_t *h = &g_hot[c][r];
     if (h->flags & (HK_PRESSED | HK_RT_ACTIVE)) return;
 
+    key_state_t *k = &g_keys[r][c];
     uint16_t fq4      = (uint16_t)((h->filt_q8 + 8) >> 4);
-    uint16_t top_q4   = (uint16_t)(h->cal_top_q8 >> 4);
+    uint16_t top_q4   = k->cal_top_q4;
     int32_t  d_q4     = (int32_t)fq4 - (int32_t)top_q4;
     uint32_t abs_d_q4 = (d_q4 < 0) ? (uint32_t)(-d_q4) : (uint32_t)d_q4;
     if (abs_d_q4 > g_rest_dev_acc) g_rest_dev_acc = (uint16_t)abs_d_q4;
 
     if (g_vdda_unstable) return;
 
-    key_state_t *k = &g_keys[r][c];
     int32_t step_q4 = (int32_t)fq4 - (int32_t)k->prev_q4;
     k->prev_q4 = fq4;
     if (step_q4 >= -24 && step_q4 <= 24 && abs_d_q4 <= 192UL) {
         k->drift_acc += d_q4;
         if (k->drift_acc >= 2048) {
-            h->cal_top_q8 += 16;
-            k->cal_top_q4  = (uint16_t)(h->cal_top_q8 >> 4);
-            k->drift_acc   = 0;
+            k->cal_top_q4++;
+            h->active_th_q8 += 16;
+            k->prev_q4       = 0xFFFFU;
+            k->drift_acc     = 0;
         } else if (k->drift_acc <= -2048) {
-            h->cal_top_q8 -= 16;
-            k->cal_top_q4  = (uint16_t)(h->cal_top_q8 >> 4);
-            k->drift_acc   = 0;
+            k->cal_top_q4--;
+            h->active_th_q8 -= 16;
+            k->prev_q4       = 0xFFFFU;
+            k->drift_acc     = 0;
         }
     } else {
         k->drift_acc = 0;
     }
 }
 
-/* Out-of-line adaptive filter step for raw excursions > 5 LSB */
+/* Out-of-line adaptive filter step for raw excursions > 5 LSB (4 register args) */
 static __attribute__((noinline)) int32_t filter_excursion(
-    hot_key_t *h, int32_t raw_q8, int32_t fq8, int32_t diff_q8, int32_t abs_q8, uint8_t stat_sh, int32_t stat_half
+    hot_key_t *h, int32_t raw_q8, int32_t fq8, uint8_t stat_sh
 ) {
+    int32_t diff_q8 = raw_q8 - fq8;
+    int32_t m       = diff_q8 >> 31;
+    int32_t abs_q8  = (diff_q8 ^ m) - m;
+
     int32_t st = h->dir_streak;
     if (diff_q8 > 0) st = (st > 0) ? (st + 1) :  1;
     else             st = (st < 0) ? (st - 1) : -1;
@@ -783,178 +807,237 @@ static __attribute__((noinline)) int32_t filter_excursion(
         return raw_q8;
     }
     if ((abs_q8 >= (snap_th + 1536) && abs_st >= 3) || abs_st >= 6) {
-        int32_t m = diff_q8 >> 31;
-        int32_t s = (((diff_q8 ^ m) - m) + 1) >> 1;
+        int32_t s = (abs_q8 + 1) >> 1;
         return fq8 + ((s ^ m) - m);
     }
-    int32_t m = diff_q8 >> 31;
-    int32_t s = (((diff_q8 ^ m) - m) + stat_half) >> stat_sh;
+    int32_t stat_half = 1L << (stat_sh - 1U);
+    int32_t s = (abs_q8 + stat_half) >> stat_sh;
     return fq8 + ((s ^ m) - m);
 }
 
 /* Cold reset helper when a previously-moving key settles back below its resting floor */
-static __attribute__((noinline)) void clear_key_travel(hot_key_t *h, uint8_t r, uint8_t c) {
-    key_state_t *k = &g_keys[r][c];
+static __attribute__((noinline)) void clear_key_travel(hot_key_t *h, key_state_t *k) {
     k->travel    = 0;
     k->up_streak = 0;
     for (uint8_t i = 0; i < 8U; i++) k->tr_hist[i] = 0;
     h->flags &= (uint8_t)~HK_HAS_TRAVEL;
 }
 
-/* Cold path: only runs when a key is actively moving (delta > rest_floor), pressed,
-   in Rapid Trigger, or in calibration mode (~<5% of updates). */
-static __attribute__((noinline)) void update_key_active(
-    hot_key_t *h, uint8_t r, uint8_t c, uint16_t fq4, uint16_t guard_scans
+static __attribute__((noinline, cold)) void key_handle_cal(
+    key_state_t *k, hot_key_t *h, uint16_t fq4, uint16_t top_q4, int32_t step_q4
 ) {
-    key_state_t *k = &g_keys[r][c];
-    int32_t step_q4 = (int32_t)fq4 - (int32_t)k->prev_q4;
-    k->prev_q4 = fq4;
-
-    uint16_t top_q4 = (uint16_t)(h->cal_top_q8 >> 4);
-
-    /* 1. Dual-polarity calibration */
-    if (g_cal_mode) {
-        int32_t  d_q4 = (int32_t)fq4 - (int32_t)top_q4;
-        uint32_t mag  = ((d_q4 < 0) ? (uint32_t)(-d_q4) : (uint32_t)d_q4) >> 4;
-        if (mag > k->cal_span && mag < 2200UL && step_q4 >= -96 && step_q4 <= 96) {
-            k->cal_span = (uint16_t)mag;
-            if (mag >= CAL_OK_SPAN) {
-                k->polarity = (d_q4 > 0) ? 1U : 0U;
-                if (k->polarity) h->flags |= HK_POLARITY;
-                else             h->flags &= (uint8_t)~HK_POLARITY;
-                k->cal_ok   = 1U;
-            }
-            key_update_inv_span(k, r, c);
+    int32_t  d_q4 = (int32_t)fq4 - (int32_t)top_q4;
+    uint32_t mag  = ((d_q4 < 0) ? (uint32_t)(-d_q4) : (uint32_t)d_q4) >> 4;
+    if (mag > k->cal_span && mag < 2200UL && step_q4 >= -96 && step_q4 <= 96) {
+        k->cal_span = (uint16_t)mag;
+        if (mag >= CAL_OK_SPAN) {
+            k->polarity = (d_q4 > 0) ? 1U : 0U;
+            if (k->polarity) h->flags |= HK_POLARITY;
+            else             h->flags &= (uint8_t)~HK_POLARITY;
+            k->cal_ok = 1U;
+            key_update_active_th(h, k);
         }
-    } else if (k->pressed || k->rt_active) {
-        k->drift_acc = 0;
+        key_update_inv_span(k, h);
     }
+}
 
-    /* 2. Full Q4 polarity-aware travel mapping + linear LUT interpolation */
-    uint32_t delta_q4;
-    if ((h->flags & HK_POLARITY) == 0U) {
-        delta_q4 = (fq4 < top_q4) ? (uint32_t)(top_q4 - fq4) : 0UL;
-    } else {
-        delta_q4 = (fq4 > top_q4) ? (uint32_t)(fq4 - top_q4) : 0UL;
-    }
-
-    uint32_t delta_int = delta_q4 >> 4;
-    if (!g_cal_mode && delta_int > k->cal_span && delta_int < 2200UL && step_q4 >= -32 && step_q4 <= 32) {
+static __attribute__((noinline, cold)) void key_expand_span(
+    key_state_t *k, const hot_key_t *h, uint32_t delta_int, int32_t step_q4
+) {
+    if (delta_int < 2200UL && step_q4 >= -32 && step_q4 <= 32) {
         k->cal_span = (uint16_t)delta_int;
-        key_update_inv_span(k, r, c);
+        key_update_inv_span(k, h);
     }
+}
 
-    uint32_t floor_q4 = (uint32_t)(h->rest_floor_q8 >> 4);
-    if (delta_q4 <= floor_q4) {
-        delta_q4 = 0UL;
-    } else {
-        delta_q4 -= floor_q4;
-    }
-    uint32_t norm_q4 = (delta_q4 * k->inv_span_q14) >> 14;
-    if (norm_q4 > (1023UL << 4)) norm_q4 = (1023UL << 4);
-
-    uint16_t tr;
-    if (g_cfg.curve_mode == 0U) {
-        uint32_t idx  = norm_q4 >> 4;
-        uint32_t frac = norm_q4 & 15U;
-        if (idx >= 1023U) {
-            tr = g_hall_lut_ccm[1023];
-        } else {
-            uint16_t y0 = g_hall_lut_ccm[idx];
-            uint16_t y1 = g_hall_lut_ccm[idx + 1U];
-            tr = (uint16_t)(y0 + (((uint32_t)(y1 - y0) * frac + 8U) >> 4));
-        }
-    } else {
-        tr = (uint16_t)((norm_q4 * 400UL + 8192UL) >> 14);
-        if (tr > 400U) tr = 400U;
-    }
-    uint16_t prev_tr = k->travel;
-    k->travel = tr;
-    if (tr != 0U) h->flags |= HK_HAS_TRAVEL;
-    else          h->flags &= (uint8_t)~HK_HAS_TRAVEL;
-
-    /* 3. Two-half-window velocity & monotonicity tracking */
+static __attribute__((noinline)) uint8_t key_snap_check(
+    key_state_t *k, uint16_t tr, uint16_t prev_tr, uint8_t rtr, uint32_t lifted
+) {
     uint8_t  half   = g_snap_half;
     uint8_t  h_idx  = k->tr_idx;
     uint16_t tr_mid = k->tr_hist[(uint8_t)((h_idx - half) & 7U)];
     uint16_t tr_old = k->tr_hist[(uint8_t)((h_idx - (uint8_t)(half << 1)) & 7U)];
     k->tr_hist[h_idx] = tr;
     k->tr_idx         = (uint8_t)((h_idx + 1U) & 7U);
-
     if (tr <= prev_tr) {
         if (k->up_streak < 255U) k->up_streak++;
     } else {
         k->up_streak = 0;
     }
+    if (!k->pressed || !k->rt_active) return 0U;
+    uint8_t min_streak = (uint8_t)((half << 1) - 1U);
+    return (rtr > 6U && lifted >= 6UL && k->up_streak >= min_streak &&
+            tr_old >= (uint16_t)(tr_mid + 3U) && tr_mid >= (uint16_t)(tr + 3U)) ? 1U : 0U;
+}
 
-    /* 4. Top deadzone */
+static __attribute__((noinline)) void key_update_non_rt(
+    key_state_t *k, hot_key_t *h, uint8_t idx, uint8_t c, uint16_t tr
+) {
+    uint16_t act = k->act_ovr ? k->act_ovr : g_cfg.actuation;
+    k->rt_active = 0;
+    h->flags    &= (uint8_t)~HK_RT_ACTIVE;
+    if (!k->pressed) {
+        if (tr >= act) set_key_state(k, h, idx, c, 1);
+    } else {
+        uint16_t rel = (act > 5U) ? (uint16_t)(act - 5U) : 0U;
+        if (tr < rel) set_key_state(k, h, idx, c, 0);
+    }
+}
+
+/* Recompute travel/RT when fq4 changed, guard expired, cal_mode, or snap_rt (tail-called) */
+static __attribute__((noinline)) uint8_t poll_row_recompute(
+    hot_key_t *h, key_state_t *k, uint32_t idx_c, int32_t fq8
+) {
+    uint8_t fl  = h->flags;
+    uint8_t idx = (uint8_t)(idx_c & 0xFFU);
+    uint8_t c   = (uint8_t)(idx_c >> 8);
+    if (__builtin_expect(!g_cal_mode && (fl & (HK_PRESSED | HK_RT_ACTIVE)) == 0U, 0)) {
+        bool at_rest = ((fl & HK_POLARITY) == 0U)
+                     ? (fq8 >= h->active_th_q8)
+                     : (fq8 <= h->active_th_q8);
+        if (at_rest) {
+            if (fl & HK_HAS_TRAVEL) {
+                clear_key_travel(h, k);
+            }
+            return 0U;
+        }
+    }
+
+    uint16_t fq4     = (uint16_t)((fq8 + 8) >> 4);
+    int32_t  step_q4 = (int32_t)fq4 - (int32_t)k->prev_q4;
+    k->prev_q4 = fq4;
+
+    uint16_t top_q4 = k->cal_top_q4;
+    if (__builtin_expect(g_cal_mode != 0U, 0)) {
+        key_handle_cal(k, h, fq4, top_q4, step_q4);
+        fl = h->flags;
+    } else if (fl & (HK_PRESSED | HK_RT_ACTIVE)) {
+        k->drift_acc = 0;
+    }
+
+    uint32_t delta_q4;
+    if ((fl & HK_POLARITY) == 0U) {
+        delta_q4 = (fq4 < top_q4) ? (uint32_t)(top_q4 - fq4) : 0UL;
+    } else {
+        delta_q4 = (fq4 > top_q4) ? (uint32_t)(fq4 - top_q4) : 0UL;
+    }
+
+    uint32_t delta_int = delta_q4 >> 4;
+    if (__builtin_expect(!g_cal_mode && delta_int > k->cal_span, 0)) {
+        key_expand_span(k, h, delta_int, step_q4);
+    }
+
+    uint32_t floor_q4 = (uint32_t)(h->rest_floor_q8 >> 4);
+    delta_q4 = (delta_q4 > floor_q4) ? (delta_q4 - floor_q4) : 0UL;
+    uint32_t norm_q4 = (delta_q4 * k->inv_span_q14) >> 14;
+    if (norm_q4 > (1023UL << 4)) norm_q4 = (1023UL << 4);
+
+    uint16_t tr;
+    if (__builtin_expect(g_cfg.curve_mode == 0U, 1)) {
+        uint32_t li   = norm_q4 >> 4;
+        uint32_t frac = norm_q4 & 15U;
+        if (li >= 1023U) {
+            tr = g_hall_lut_ccm[1023];
+        } else {
+            uint16_t y0 = g_hall_lut_ccm[li];
+            uint16_t y1 = g_hall_lut_ccm[li + 1U];
+            tr = (uint16_t)(y0 + (((uint32_t)(y1 - y0) * frac + 8U) >> 4));
+        }
+    } else {
+        tr = (uint16_t)((norm_q4 * 400UL + 8192UL) >> 14);
+        if (tr > 400U) tr = 400U;
+    }
+
+    uint16_t prev_tr = k->travel;
+    k->travel = tr;
+    if (tr != 0U) fl |= HK_HAS_TRAVEL;
+    else          fl &= (uint8_t)~HK_HAS_TRAVEL;
+    if (h->guard_cnt == 0U) fl &= (uint8_t)~HK_GUARD_BLOCK;
+    h->flags = fl;
+
+    uint8_t snap_up = 0;
+    if (__builtin_expect(g_cfg.snap_rt != 0U, 0)) {
+        uint8_t  rtr    = k->rt_r_ovr ? k->rt_r_ovr : g_cfg.rt_release;
+        uint32_t lifted = (tr < k->rt_ref) ? (uint32_t)(k->rt_ref - tr) : 0UL;
+        snap_up = key_snap_check(k, tr, prev_tr, rtr, lifted);
+    }
+
     if (tr <= g_cfg.top_dz) {
-        set_key_state(k, h, r, c, 0, guard_scans);
+        set_key_state(k, h, idx, c, 0);
         if (!k->pressed) {
             k->rt_active = 0;
             h->flags    &= (uint8_t)~HK_RT_ACTIVE;
             k->rt_ref    = tr;
         }
-        return;
+        return (h->flags & HK_PRESSED);
     }
 
-    uint16_t act = k->act_ovr  ? k->act_ovr  : g_cfg.actuation;
-    uint8_t  rtp = k->rt_p_ovr ? k->rt_p_ovr : g_cfg.rt_press;
-    uint8_t  rtr = k->rt_r_ovr ? k->rt_r_ovr : g_cfg.rt_release;
-
-    if (!g_cfg.rt_enable) {
-        k->rt_active = 0;
-        h->flags    &= (uint8_t)~HK_RT_ACTIVE;
-        if (!k->pressed) {
-            if (tr >= act) set_key_state(k, h, r, c, 1, guard_scans);
-        } else {
-            uint16_t rel = (act > 5U) ? (uint16_t)(act - 5U) : 0U;
-            if (tr < rel) set_key_state(k, h, r, c, 0, guard_scans);
-        }
-        return;
+    if (__builtin_expect(!g_cfg.rt_enable, 0)) {
+        key_update_non_rt(k, h, idx, c, tr);
+        return (h->flags & HK_PRESSED);
     }
 
-    /* 5. Rapid Trigger state machine */
     if (!k->rt_active) {
+        uint16_t act = k->act_ovr ? k->act_ovr : g_cfg.actuation;
         if (tr >= act) {
-            set_key_state(k, h, r, c, 1, guard_scans);
+            set_key_state(k, h, idx, c, 1);
             if (k->pressed) {
                 k->rt_active = 1;
                 h->flags    |= HK_RT_ACTIVE;
                 k->rt_ref    = tr;
             }
         }
-        return;
+        return (h->flags & HK_PRESSED);
     }
 
-    if (!g_cfg.rt_continuous && !k->pressed && tr < act) {
-        k->rt_active = 0;
-        h->flags    &= (uint8_t)~HK_RT_ACTIVE;
-        return;
+    if (__builtin_expect(!g_cfg.rt_continuous && !k->pressed, 0)) {
+        uint16_t act = k->act_ovr ? k->act_ovr : g_cfg.actuation;
+        if (tr < act) {
+            k->rt_active = 0;
+            h->flags    &= (uint8_t)~HK_RT_ACTIVE;
+            return (h->flags & HK_PRESSED);
+        }
     }
 
-    /* Inflection-Point Snap-Release (toggleable via g_cfg.snap_rt) */
-    uint8_t min_streak = (uint8_t)((half << 1) - 1U);
     if (k->pressed) {
         if (tr > k->rt_ref) {
             k->rt_ref = tr;
         } else {
-            uint32_t lifted  = (uint32_t)(k->rt_ref - tr);
-            uint8_t  snap_up = (g_cfg.snap_rt && rtr > 6U && lifted >= 6UL && k->up_streak >= min_streak &&
-                                tr_old >= (uint16_t)(tr_mid + 3U) && tr_mid >= (uint16_t)(tr + 3U));
+            uint8_t  rtr    = k->rt_r_ovr ? k->rt_r_ovr : g_cfg.rt_release;
+            uint32_t lifted = (uint32_t)(k->rt_ref - tr);
             if (lifted >= rtr || snap_up) {
-                set_key_state(k, h, r, c, 0, guard_scans);
+                set_key_state(k, h, idx, c, 0);
                 if (!k->pressed) k->rt_ref = tr;
             }
         }
     } else {
         if (tr < k->rt_ref) {
             k->rt_ref = tr;
-        } else if ((uint32_t)(tr - k->rt_ref) >= rtp) {
-            set_key_state(k, h, r, c, 1, guard_scans);
-            if (k->pressed) k->rt_ref = tr;
+        } else {
+            uint8_t rtp = k->rt_p_ovr ? k->rt_p_ovr : g_cfg.rt_press;
+            if ((uint32_t)(tr - k->rt_ref) >= rtp) {
+                set_key_state(k, h, idx, c, 1);
+                if (k->pressed) k->rt_ref = tr;
+            }
         }
     }
+    return (h->flags & HK_PRESSED);
+}
+
+/* Tiny steady-value fast gate (~80 B, fits inside 1 KB ART ICache alongside scanner_poll_col) */
+static __attribute__((noinline)) uint8_t poll_row_active(
+    hot_key_t *h, uint8_t r, uint8_t c, int32_t fq8
+) {
+    uint8_t fl  = h->flags;
+    uint8_t idx = (uint8_t)(r * MATRIX_COLS + c);
+    key_state_t *k = &g_keys[0][0] + idx;
+    uint16_t fq4 = (uint16_t)((fq8 + 8) >> 4);
+    if (__builtin_expect(fq4 == k->prev_q4 &&
+                         (fl & (HK_HAS_TRAVEL | HK_GUARD_BLOCK)) == HK_HAS_TRAVEL &&
+                         !g_cal_mode && !g_cfg.snap_rt, 1)) {
+        return (fl & HK_PRESSED);
+    }
+    return poll_row_recompute(h, k, (uint32_t)idx | ((uint32_t)c << 8), fq8);
 }
 
 /* General column processor for non-default ema (0/2/3), cal_mode=1, or 16 kHz mode */
@@ -975,12 +1058,13 @@ static __attribute__((noinline)) uint8_t poll_col_generic(uint8_t c, uint8_t any
     const int32_t stat_half = 1L << (stat_sh - 1U);
     uint8_t       row_mask  = g_col_row_mask[c];
     hot_key_t    *h         = &g_hot[c][0];
+    uint8_t       rem_guard = 0;
 
     #pragma GCC unroll 1
     for (uint8_t r = 0; r < MATRIX_ROWS; r++, h++) {
         if ((row_mask & (1U << r)) == 0U) continue;
         if (__builtin_expect(h->guard_cnt != 0U, 0)) {
-            if (--h->guard_cnt == 0U && g_guard_active > 0U) g_guard_active--;
+            if (--h->guard_cnt != 0U) rem_guard = 1;
         }
 
         int32_t raw_q8 = (int32_t)raw_q8_arr[r];
@@ -988,15 +1072,11 @@ static __attribute__((noinline)) uint8_t poll_col_generic(uint8_t c, uint8_t any
         if (base != 0U) {
             fq8 = h->filt_q8;
             int32_t diff_q8 = raw_q8 - fq8;
-            int32_t m       = diff_q8 >> 31;
-            int32_t abs_q8  = (diff_q8 ^ m) - m;
-
-            if (__builtin_expect(abs_q8 <= 1280, 1)) {
+            if (__builtin_expect((uint32_t)(diff_q8 + 1280) <= 2560U, 1)) {
                 h->dir_streak = 0;
-                int32_t step  = (abs_q8 + stat_half) >> stat_sh;
-                fq8 += (step ^ m) - m;
+                fq8 += (diff_q8 + stat_half) >> stat_sh;
             } else {
-                fq8 = filter_excursion(h, raw_q8, fq8, diff_q8, abs_q8, stat_sh, stat_half);
+                fq8 = filter_excursion(h, raw_q8, fq8, stat_sh);
             }
         } else {
             fq8           = raw_q8;
@@ -1004,84 +1084,56 @@ static __attribute__((noinline)) uint8_t poll_col_generic(uint8_t c, uint8_t any
         }
         h->filt_q8 = fq8;
 
-        uint8_t fl = h->flags;
-        if (__builtin_expect((cal_mode | (fl & (HK_PRESSED | HK_RT_ACTIVE))) == 0U, 1)) {
-            int32_t d_press = ((fl & HK_POLARITY) == 0U)
-                            ? (h->cal_top_q8 - fq8)
-                            : (fq8 - h->cal_top_q8);
-            if (__builtin_expect(d_press <= (int32_t)h->rest_floor_q8, 1)) {
-                if (__builtin_expect((fl & HK_HAS_TRAVEL) != 0U, 0)) {
-                    clear_key_travel(h, r, c);
-                }
-                continue;
-            }
+        if (__builtin_expect((cal_mode | h->flags) != 0U || fq8 < h->active_th_q8, 0)) {
+            any |= poll_row_active(h, r, c, fq8);
         }
-        update_key_active(h, r, c, (uint16_t)((fq8 + 8) >> 4), g_guard_scans);
-        any |= (h->flags & HK_PRESSED);
+        if (h->guard_cnt != 0U) rem_guard = 1;
     }
+    if (!rem_guard) g_guard_col_mask &= (uint16_t)~(1U << c);
     return any;
 }
 
-/* Tick chatter guard timers for column c when g_guard_active > 0 */
+/* Tick chatter guard timers only for column c when its bit in g_guard_col_mask is set */
 static __attribute__((noinline)) void tick_col_guards(uint8_t c) {
     hot_key_t *h = &g_hot[c][0];
+    uint8_t rem = 0;
     for (uint8_t r = 0; r < MATRIX_ROWS; r++, h++) {
         if (h->guard_cnt != 0U) {
-            if (--h->guard_cnt == 0U && g_guard_active > 0U) g_guard_active--;
+            if (--h->guard_cnt != 0U) rem = 1;
         }
     }
+    if (!rem) g_guard_col_mask &= (uint16_t)~(1U << c);
 }
 
-/* Unrolled 24 kHz row fast path (alpha=1/32 stationary, direct Q8 rest check) */
+/* Unrolled 24 kHz row fast path (195 cyc/col idle; fits in 1 KB ART ICache with poll_row_active) */
 #define POLL_ROW_FAST24(R, RAW_Q8_EXPR) do {                                        \
     if (row_mask & (1U << (R))) {                                                   \
         hot_key_t *h    = &col_hot[(R)];                                            \
         int32_t raw_q8  = (int32_t)(RAW_Q8_EXPR);                                   \
         int32_t fq8     = h->filt_q8;                                               \
         int32_t diff_q8 = raw_q8 - fq8;                                             \
-        int32_t m       = diff_q8 >> 31;                                            \
-        int32_t abs_q8  = (diff_q8 ^ m) - m;                                        \
-        if (__builtin_expect(abs_q8 <= 1280, 1)) {                                  \
+        if (__builtin_expect((uint32_t)(diff_q8 + 1280) <= 2560U, 1)) {             \
             h->dir_streak = 0;                                                      \
-            int32_t step  = (abs_q8 + 16) >> 5;                                     \
-            fq8 += (step ^ m) - m;                                                  \
+            fq8 += (diff_q8 + 16) >> 5;                                             \
         } else {                                                                    \
-            fq8 = filter_excursion(h, raw_q8, fq8, diff_q8, abs_q8, 5U, 16);        \
+            fq8 = filter_excursion(h, raw_q8, fq8, 5U);                             \
         }                                                                           \
         h->filt_q8 = fq8;                                                           \
-        uint8_t fl = h->flags;                                                      \
-        if (__builtin_expect((fl & (HK_PRESSED | HK_RT_ACTIVE)) == 0U, 1)) {        \
-            int32_t d_press = ((fl & HK_POLARITY) == 0U)                            \
-                            ? (h->cal_top_q8 - fq8)                                 \
-                            : (fq8 - h->cal_top_q8);                                \
-            if (__builtin_expect(d_press <= (int32_t)h->rest_floor_q8, 1)) {        \
-                if (__builtin_expect((fl & HK_HAS_TRAVEL) != 0U, 0)) {              \
-                    clear_key_travel(h, (R), c);                                    \
-                }                                                                   \
-            } else {                                                                \
-                update_key_active(h, (R), c, (uint16_t)((fq8 + 8) >> 4), g_guard_scans); \
-                any |= (h->flags & HK_PRESSED);                                     \
-            }                                                                       \
-        } else {                                                                    \
-            update_key_active(h, (R), c, (uint16_t)((fq8 + 8) >> 4), g_guard_scans); \
-            any |= (h->flags & HK_PRESSED);                                         \
+        if (__builtin_expect(h->flags != 0U || fq8 < h->active_th_q8, 0)) {         \
+            any |= poll_row_active(h, (R), c, fq8);                                 \
         }                                                                           \
     }                                                                               \
 } while (0)
 
 /* Process one completed DMA column; returns true every 14 columns */
 __attribute__((noinline)) bool scanner_poll_col(void) {
-    if (__builtin_expect(g_col_cnt == 0U, 0)) {
-        g_any_acc = 0U;
-    }
-
     uint8_t c = g_proc_col;
     wait_col_ready(c);
     uint32_t t0 = DWT_CYCCNT;
 
     uint8_t any = g_any_acc;
     if (__builtin_expect(g_pipelined_24k && g_cfg.ema_shift == 1U && g_cal_mode == 0U, 1)) {
-        if (__builtin_expect(g_guard_active != 0U, 0)) tick_col_guards(c);
+        if (__builtin_expect((g_guard_col_mask & (uint16_t)(1U << c)) != 0U, 0)) tick_col_guards(c);
 
         const volatile uint16_t *src = g_dma_ring[c];
         uint8_t    row_mask = g_col_row_mask[c];
@@ -1104,14 +1156,19 @@ __attribute__((noinline)) bool scanner_poll_col(void) {
     g_col_cyc_cnt++;
     if (cyc > g_col_cyc_peak) g_col_cyc_peak = cyc;
 
-    if (++g_col_cnt >= MATRIX_COLS) {
-        g_col_cnt     = 0U;
-        g_any_pressed = any;
-        if (__builtin_expect(g_cal_mode == 0U, 1)) {
+    uint8_t cnt = (uint8_t)(g_col_cnt + 1U);
+    if (__builtin_expect(cnt == 7U, 0)) {
+        if (__builtin_expect(g_cal_mode == 0U && ((++g_drift_div) & 3U) == 0U, 0)) {
             scanner_drift_one_key();
         }
+    }
+    if (__builtin_expect(cnt >= MATRIX_COLS, 0)) {
+        g_col_cnt     = 0U;
+        g_any_pressed = any;
+        g_any_acc     = 0U;
         return true;
     }
+    g_col_cnt = cnt;
     return false;
 }
 
@@ -1127,6 +1184,8 @@ void scanner_build_nkro_report(uint8_t report[16]) {
 
     uint8_t fn_held = (g_fn_pressed_cnt != 0U) ? 1U : 0U;
     uint8_t mods = 0;
+    const uint8_t *km0 = &g_keymap[0][0][0];
+    const uint8_t *km1 = &g_keymap[1][0][0];
 
     for (uint8_t w = 0; w < 3U; w++) {
         uint32_t m = g_pressed_mask[w];
@@ -1135,12 +1194,10 @@ void scanner_build_nkro_report(uint8_t report[16]) {
             m &= (m - 1UL);
             uint8_t idx = (uint8_t)((w << 5) + bit);
             if (idx >= MATRIX_KEYS) break;
-            uint8_t r = (uint8_t)(idx / MATRIX_COLS);
-            uint8_t c = (uint8_t)(idx % MATRIX_COLS);
 
-            uint8_t kc = g_keymap[0][r][c];
-            if (fn_held && g_keymap[1][r][c] != 0x00U) {
-                kc = g_keymap[1][r][c];
+            uint8_t kc = km0[idx];
+            if (fn_held && km1[idx] != 0x00U) {
+                kc = km1[idx];
             }
             if (kc == 0x00U || kc == KC_FN) continue;
 

@@ -20,18 +20,8 @@ static inline void put_u32(uint8_t *p, uint32_t v) {
 }
 
 __attribute__((cold, noinline))
-static void handle_vendor_cmd(const uint8_t req[32]) {
-    uint8_t rep[32];
-    for (int i = 0; i < 32; i++) rep[i] = 0;
-
-    if (req[0] == 0x96U && req[1] == 0x96U && req[3] == 0x96U) {
-        scanner_pause();
-        bootloader_jump();
-    }
-
+static void handle_vendor_cmd_slow(const uint8_t req[32], uint8_t rep[32]) {
     uint8_t cmd = req[0];
-    rep[0] = cmd;
-
     switch (cmd) {
     case 0x01U: {
         uint16_t hz = (g_scan_hz > 65535UL) ? 65535U : (uint16_t)g_scan_hz;
@@ -62,20 +52,6 @@ static void handle_vendor_cmd(const uint8_t req[32]) {
         rep[30] = g_cfg.snap_rt;
         break;
     }
-    case 0x02U: {
-        uint32_t start = req[1];
-        uint32_t cnt   = req[2] > 6U ? 6U : req[2];
-        rep[1] = (uint8_t)start;
-        const key_state_t *kf = &g_keys[0][0];
-        for (uint32_t i = 0; i < cnt && (start + i) < MATRIX_KEYS; i++) {
-            uint32_t idx = start + i;
-            uint8_t o = (uint8_t)(2U + i * 5U);
-            put_u16(&rep[o + 0], scanner_get_raw_adc((uint8_t)(idx / MATRIX_COLS), (uint8_t)(idx % MATRIX_COLS)));
-            put_u16(&rep[o + 2], kf[idx].travel);
-            rep[o + 4] = kf[idx].pressed;
-        }
-        break;
-    }
     case 0x03U: {
         g_cfg.sandbox       = req[1] ? 1U : 0U;
         g_cfg.rt_enable     = req[2] ? 1U : 0U;
@@ -103,6 +79,8 @@ static void handle_vendor_cmd(const uint8_t req[32]) {
             scanner_update_timing_cache();
         }
         g_cfg.snap_rt  = req[15] ? 1U : 0U;
+        key_state_t *kf = &g_keys[0][0];
+        for (uint8_t i = 0; i < MATRIX_KEYS; i++) kf[i].prev_q4 = 0xFFFFU;
         g_matrix_dirty = 1;
         rep[1] = 0x01U;
         break;
@@ -133,6 +111,7 @@ static void handle_vendor_cmd(const uint8_t req[32]) {
             k->act_ovr  = act;
             k->rt_p_ovr = rtp;
             k->rt_r_ovr = rtr;
+            k->prev_q4  = 0xFFFFU;
         }
         rep[1] = 0x01U;
         break;
@@ -199,18 +178,6 @@ static void handle_vendor_cmd(const uint8_t req[32]) {
         rep[10] = n;
         break;
     }
-    case 0x0CU: {
-        uint32_t start = req[1];
-        rep[1] = (uint8_t)start;
-        const key_state_t *kf = &g_keys[0][0];
-        for (uint32_t i = 0; i < 30U && (start + i) < MATRIX_KEYS; i++) {
-            const key_state_t *k = &kf[start + i];
-            uint16_t t = (uint16_t)((k->travel + 2U) >> 2);
-            if (t > 127U) t = 127U;
-            rep[2 + i] = (uint8_t)(t | (k->pressed ? 0x80U : 0U));
-        }
-        break;
-    }
     case 0x0DU: {
         uint32_t start = req[1];
         rep[1] = (uint8_t)start;
@@ -224,7 +191,57 @@ static void handle_vendor_cmd(const uint8_t req[32]) {
         }
         break;
     }
-    case 0x0EU: {
+    default:
+        return;
+    }
+
+    usb_vendor_tx(rep);
+}
+
+__attribute__((noinline))
+static void handle_vendor_cmd(const uint8_t req[32]) {
+    uint8_t rep[32];
+    for (int i = 0; i < 32; i++) rep[i] = 0;
+
+    if (req[0] == 0x96U && req[1] == 0x96U && req[3] == 0x96U) {
+        scanner_pause();
+        bootloader_jump();
+    }
+
+    uint8_t cmd = req[0];
+    rep[0] = cmd;
+
+    if (cmd == 0x0CU) {
+        uint32_t start = req[1];
+        rep[1] = (uint8_t)start;
+        if (start < MATRIX_KEYS) {
+            const key_state_t *kf = &g_keys[0][0] + start;
+            uint32_t n = MATRIX_KEYS - start;
+            if (n > 30U) n = 30U;
+            for (uint32_t i = 0; i < n; i++) {
+                uint32_t t = ((uint32_t)kf[i].travel + 2U) >> 2;
+                rep[2 + i] = (uint8_t)(t | ((uint32_t)kf[i].pressed << 7));
+            }
+        }
+        usb_vendor_tx(rep);
+    } else if (cmd == 0x02U) {
+        uint32_t start = req[1];
+        uint32_t cnt   = req[2] > 6U ? 6U : req[2];
+        rep[1] = (uint8_t)start;
+        if (start < MATRIX_KEYS) {
+            const key_state_t *kf = &g_keys[0][0];
+            uint8_t r = (uint8_t)(start / MATRIX_COLS);
+            uint8_t c = (uint8_t)(start % MATRIX_COLS);
+            for (uint32_t i = 0; i < cnt && (start + i) < MATRIX_KEYS; i++) {
+                uint8_t o = (uint8_t)(2U + i * 5U);
+                put_u16(&rep[o + 0], scanner_get_raw_adc(r, c));
+                put_u16(&rep[o + 2], kf[start + i].travel);
+                rep[o + 4] = kf[start + i].pressed;
+                if (++c >= MATRIX_COLS) { c = 0; r++; }
+            }
+        }
+        usb_vendor_tx(rep);
+    } else if (cmd == 0x0EU) {
         uint16_t hz = (g_scan_hz > 65535UL) ? 65535U : (uint16_t)g_scan_hz;
         rep[1]  = g_sof_locked;
         put_u16(&rep[2],  hz);
@@ -240,13 +257,10 @@ static void handle_vendor_cmd(const uint8_t req[32]) {
         put_u16(&rep[28], g_usb_in_offset_cyc);
         rep[30] = g_usb_in_offset_valid;
         rep[31] = g_pipelined_24k;
-        break;
+        usb_vendor_tx(rep);
+    } else {
+        handle_vendor_cmd_slow(req, rep);
     }
-    default:
-        return;
-    }
-
-    usb_vendor_tx(rep);
 }
 
 static inline bool report_changed(const uint8_t a[16], const uint8_t b[16]) {
@@ -296,19 +310,13 @@ int main(void) {
     while (1) {
         bool scan_done = scanner_poll_col();
 
-        if (__builtin_expect(g_matrix_dirty, 0)) {
+        if (__builtin_expect(g_matrix_dirty && was_cfg, 0)) {
             active_in_s = 1;
-            if (usb_hs_configured()) {
-                if (!was_cfg) {
-                    was_cfg = true;
-                    on_usb_connect(prev_rep, cur_rep);
-                }
-                g_matrix_dirty = 0;
-                scanner_build_nkro_report(cur_rep);
-                if (report_changed(cur_rep, prev_rep)) {
-                    for (int i = 0; i < 16; i++) prev_rep[i] = cur_rep[i];
-                    usb_submit_keyboard(cur_rep);
-                }
+            g_matrix_dirty = 0;
+            scanner_build_nkro_report(cur_rep);
+            if (report_changed(cur_rep, prev_rep)) {
+                for (int i = 0; i < 16; i++) prev_rep[i] = cur_rep[i];
+                usb_submit_keyboard(cur_rep);
             }
         }
 
